@@ -2927,9 +2927,9 @@ namespace rhi
                     m_bindlessDirtyTextures.erase(
                         std::remove(m_bindlessDirtyTextures.begin(), m_bindlessDirtyTextures.end(), object),
                         m_bindlessDirtyTextures.end());
-                for (VkTexture *&slotTex : m_bindlessSlots)
-                    if (slotTex == object)
-                        slotTex = nullptr;
+                for (size_t s = 1; s < m_bindlessSlots.size(); ++s)
+                    if (m_bindlessSlots[s] == object)
+                        unregisterBindlessTexture(static_cast<uint32_t>(s));
                 if (object == m_pipeline)
                 {
                     m_pipeline = nullptr;

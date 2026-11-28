@@ -622,7 +622,7 @@ namespace rhi
             BufferPages bufferPages;
             StagingPool staging;
             TextureHeaps textureHeaps;
-            bool alive = false;
+            std::atomic<bool> alive{false};
             uint32_t frame = 0;
             std::array<std::vector<std::function<void()>>, kFrames> garbage;
             std::function<void(const void *)> unbind;
@@ -753,21 +753,25 @@ namespace rhi
                 });
             }
 
+            void stopReaper()
+            {
+                if (!reaper.joinable())
+                    return;
+                {
+                    std::lock_guard<std::mutex> lock(reaperMutex);
+                    reaperStop = true;
+                }
+                reaperWake.notify_one();
+                reaper.join(); // (it empties the queue first)
+            }
+
             ~Core()
             {
                 for (uint32_t i = 0; i < kFrames; ++i)
                     collect(i);
                 for (auto &f : takeOrphans())
                     f();
-                if (reaper.joinable())
-                {
-                    {
-                        std::lock_guard<std::mutex> lock(reaperMutex);
-                        reaperStop = true;
-                    }
-                    reaperWake.notify_one();
-                    reaper.join(); // (it empties the queue first)
-                }
+                stopReaper();
             }
 
             std::mutex reaperMutex;
@@ -1205,6 +1209,7 @@ namespace rhi
                     m_core->collect(i);
                 for (auto &f : m_core->takeOrphans())
                     f();
+                m_core->stopReaper();
                 for (UINT i = 0; i < kBackbuffers; ++i)
                     m_core->rtvs.free(m_backRtv[i]);
                 m_core->srvs.free(m_nullSrv);
@@ -2797,9 +2802,9 @@ namespace rhi
                     m_bindlessDirtyTextures.erase(
                         std::remove(m_bindlessDirtyTextures.begin(), m_bindlessDirtyTextures.end(), object),
                         m_bindlessDirtyTextures.end());
-                for (DxTexture *&slotTex : m_bindlessSlots)
-                    if (slotTex == object)
-                        slotTex = nullptr;
+                for (size_t s = 1; s < m_bindlessSlots.size(); ++s)
+                    if (m_bindlessSlots[s] == object)
+                        unregisterBindlessTexture(static_cast<uint32_t>(s));
                 if (object == m_pipeline)
                     m_pipeline = nullptr;
                 if (object == m_computePipeline)
