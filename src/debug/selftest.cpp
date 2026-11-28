@@ -8,12 +8,16 @@
 #include <ps2_recompiled_functions.h>
 
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "render/gs_shaders.h"
+#include "rhi/rhi.h"
 #include "runtime/gs/gs_cpu_backend.h"
 
 namespace vcs
@@ -237,6 +241,124 @@ namespace vcs
             testSph(0.0f, 0.0f, -1.5f, 1.0f, 0.0f, -1.5f, 0.0f, -6.360f, 0.071f, 0.610f, 0u);
             return (cmpFail ? 1 : 0) + (sphFail ? 1 : 0);
         }
+
+        // Headless GPU smoke test for compute -> UAV barrier -> indirect indexed draw with bindless texture sampling.
+        int checkGpuComputeIndirect()
+        {
+            int fails = 0;
+            const char *rhiDebugEnv = std::getenv("PS2X_RHI_DEBUG");
+            const bool rhiDebug = rhiDebugEnv && *rhiDebugEnv != '0';
+            for (rhi::Backend bk : {rhi::Backend::D3D12, rhi::Backend::Vulkan})
+            {
+                if (!rhi::backendBuilt(bk))
+                    continue;
+                std::string err;
+                rhi::DeviceDesc dd{};
+                dd.backend = bk;
+                dd.nativeWindow = nullptr; // headless offscreen
+                dd.offscreen = true;
+                dd.width = 64;
+                dd.height = 64;
+                dd.debug = rhiDebug;
+                auto dev = rhi::createDevice(dd, err);
+                if (!dev)
+                {
+                    if (bk == rhi::Backend::Vulkan)
+                        continue; // optional if no Vulkan ICD installed
+                    std::fprintf(stderr, "[selftest] FAIL rhi(%s): %s\n", rhi::backendName(bk), err.c_str());
+                    ++fails;
+                    continue;
+                }
+                const auto caps = dev->capabilities();
+                if (!caps.compute || !caps.indirectCount || !caps.bindlessTextures)
+                {
+                    std::fprintf(stderr, "[selftest] FAIL rhi(%s) caps: c=%d ic=%d b=%d\n", rhi::backendName(bk),
+                                 int(caps.compute), int(caps.indirectCount), int(caps.bindlessTextures));
+                    ++fails;
+                    continue;
+                }
+                const auto &sh = render::gsShaders(bk);
+                auto cs = dev->createComputePipeline({sh.gpuSelfTestCS, "gpu selftest cs"});
+                struct V
+                {
+                    float x, y, u, v;
+                };
+                const V quad[4] = {{-1, -1, 0, 1}, {1, -1, 1, 1}, {1, 1, 1, 0}, {-1, 1, 0, 0}};
+                const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+                auto vb = dev->createBuffer({sizeof(quad), rhi::BufferUsage::Vertex, false, "st vb"}, quad);
+                auto ib = dev->createBuffer({sizeof(idx), rhi::BufferUsage::Index, false, "st ib"}, idx);
+                auto args = dev->createBuffer({20, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st args", 20});
+                auto cnt = dev->createBuffer({4, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cnt", 4});
+                auto ids = dev->createBuffer({4, rhi::BufferUsage::Storage | rhi::BufferUsage::Vertex, false, "st ids", 4});
+                auto meta = dev->createBuffer({32, rhi::BufferUsage::Storage, false, "st meta", 32});
+                auto cb = dev->createBuffer({16, rhi::BufferUsage::Constant, true, "st cb"});
+                const uint32_t texel[4] = {0xFF4080FFu, 0xFF4080FFu, 0xFF4080FFu, 0xFF4080FFu}; // RGBA8 (255,128,64,255)
+                auto tex = dev->createTexture({2, 2, rhi::Format::RGBA8, rhi::UsageSampled, "st tex"}, texel, 8);
+                auto samp = dev->createSampler({});
+                auto rt = dev->createTexture({64, 64, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st rt"});
+                const uint32_t slot = dev->registerBindlessTexture(tex.get(), samp.get());
+                auto toBits = [](float f) {
+                    uint32_t u;
+                    std::memcpy(&u, &f, 4);
+                    return u;
+                };
+                const uint32_t params[4] = {slot, toBits(0.5f), toBits(1.0f), toBits(1.0f)};
+                if (cb)
+                    dev->updateBuffer(*cb, params, sizeof(params));
+
+                rhi::PipelineDesc pd{};
+                pd.vertex = sh.gpuSelfTestVS;
+                pd.pixel = sh.gpuSelfTestPS;
+                pd.stride = sizeof(V);
+                pd.instanceStride = 4;
+                pd.depth.test = false;
+                pd.depth.write = false;
+                pd.bindless = true;
+                pd.attributes = {
+                    {"POSITION", 0, rhi::VertexFormat::Float2, 0, 0, false},
+                    {"TEXCOORD", 0, rhi::VertexFormat::Float2, 8, 0, false},
+                    {"CHUNK_ID", 0, rhi::VertexFormat::UInt1, 0, 1, true},
+                };
+                pd.name = "gpu selftest gfx";
+                auto gp = dev->createPipeline(pd);
+                bool ok = cs && gp && vb && ib && args && cnt && ids && meta && cb && tex && samp && rt && slot > 0u;
+                std::vector<uint8_t> px(64u * 64u * 4u, 0);
+                if (ok)
+                {
+                    dev->setComputePipeline(cs.get());
+                    dev->setComputeConstants(0, cb.get());
+                    dev->setStorageBuffer(0, args.get(), false);
+                    dev->setStorageBuffer(1, cnt.get(), false);
+                    dev->setStorageBuffer(2, ids.get(), false);
+                    dev->setStorageBuffer(3, meta.get(), false);
+                    dev->dispatch(1, 1, 1);
+                    dev->uavBarrier();
+
+                    rhi::PassDesc pass{};
+                    pass.color = rt.get();
+                    pass.clearColor = true;
+                    pass.name = "gpu selftest pass";
+                    dev->beginPass(pass);
+                    dev->setPipeline(*gp);
+                    dev->setVertexBufferSlot(0, vb.get(), 0, sizeof(V));
+                    dev->setVertexBufferSlot(1, ids.get(), 0, 4);
+                    dev->setIndexBuffer(*ib, false);
+                    dev->setGraphicsStorageBuffer(0, meta.get());
+                    dev->drawIndexedIndirectCount(*args, 0, *cnt, 0, 1, 20);
+                    dev->endPass();
+
+                    ok = dev->readTexture(*rt, 0, 0, 64, 64, px.data(), 64u * 4u);
+                }
+                const size_t off = (32u * 64u + 32u) * 4u;
+                ok = ok && std::abs(int(px[off + 0]) - 128) <= 2 && std::abs(int(px[off + 1]) - 128) <= 2 &&
+                     std::abs(int(px[off + 2]) - 64) <= 2 && px[off + 3] >= 253;
+                std::fprintf(stderr, "[selftest] %s gpu compute->indirect (%s): rgba=(%u,%u,%u,%u) slot=%u\n",
+                             ok ? "ok  " : "FAIL", rhi::backendName(bk), px[off + 0], px[off + 1], px[off + 2], px[off + 3], slot);
+                dev->unregisterBindlessTexture(slot);
+                fails += ok ? 0 : 1;
+            }
+            return fails;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -329,6 +451,7 @@ namespace vcs
         }
         failures += checkMmi();
         failures += checkFpu(runtime);
+        failures += checkGpuComputeIndirect();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);
         return failures == 0;
     }
