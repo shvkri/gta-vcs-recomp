@@ -410,6 +410,8 @@ namespace rhi
             // ---- resources ----------------------------------------------------------------------------------------
             std::unique_ptr<Texture> createTexture(const TextureDesc &desc, const void *data, uint32_t rowPitch) override
             {
+                if (desc.usage & UsageStorage)
+                    return nullptr;
                 auto t = std::make_unique<D3DTexture>(desc);
                 D3D11_TEXTURE2D_DESC td{};
                 td.Width = std::max(1u, desc.width);
@@ -591,14 +593,24 @@ namespace rhi
 
             std::unique_ptr<Buffer> createBuffer(const BufferDesc &desc, const void *data) override
             {
+                if (hasUsage(desc.usage, BufferUsage::Storage) || hasUsage(desc.usage, BufferUsage::Indirect))
+                    return nullptr;
+                const bool isConstant = hasUsage(desc.usage, BufferUsage::Constant);
+                UINT bindFlags = 0;
+                if (hasUsage(desc.usage, BufferUsage::Vertex))
+                    bindFlags |= D3D11_BIND_VERTEX_BUFFER;
+                if (hasUsage(desc.usage, BufferUsage::Index))
+                    bindFlags |= D3D11_BIND_INDEX_BUFFER;
+                if (isConstant)
+                    bindFlags |= D3D11_BIND_CONSTANT_BUFFER;
+                if (!bindFlags || (isConstant && bindFlags != D3D11_BIND_CONSTANT_BUFFER))
+                    return nullptr;
                 auto b = std::make_unique<D3DBuffer>(desc);
                 D3D11_BUFFER_DESC bd{};
-                bd.ByteWidth = static_cast<UINT>(desc.usage == BufferUsage::Constant ? (desc.size + 15u) & ~size_t(15) : desc.size);
+                bd.ByteWidth = static_cast<UINT>(isConstant ? (desc.size + 15u) & ~size_t(15) : desc.size);
                 bd.Usage = desc.dynamic ? D3D11_USAGE_DYNAMIC : D3D11_USAGE_DEFAULT;
                 bd.CPUAccessFlags = desc.dynamic ? D3D11_CPU_ACCESS_WRITE : 0u;
-                bd.BindFlags = desc.usage == BufferUsage::Vertex  ? D3D11_BIND_VERTEX_BUFFER
-                               : desc.usage == BufferUsage::Index ? D3D11_BIND_INDEX_BUFFER
-                                                                  : D3D11_BIND_CONSTANT_BUFFER;
+                bd.BindFlags = bindFlags;
                 D3D11_SUBRESOURCE_DATA init{data, 0, 0};
                 if (FAILED(m_device->CreateBuffer(&bd, data ? &init : nullptr, &b->buffer)))
                 {
@@ -662,8 +674,16 @@ namespace rhi
                 {
                     std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
                     for (const VertexAttribute &a : desc.attributes)
+                    {
+                        if (a.inputSlot != 0 || a.instanceRate)
+                        {
+                            std::fprintf(stderr, "[rhi] instanced/multi-slot input layout of pipeline '%s' rejected\n",
+                                         desc.name ? desc.name : "?");
+                            return nullptr;
+                        }
                         elements.push_back({a.semantic, a.semanticIndex, vertexFormat(a.format), 0, a.offset,
                                             D3D11_INPUT_PER_VERTEX_DATA, 0});
+                    }
                     if (FAILED(m_device->CreateInputLayout(elements.data(), static_cast<UINT>(elements.size()), desc.vertex.data,
                                                            desc.vertex.size, &p->layout)))
                     {
@@ -672,6 +692,7 @@ namespace rhi
                     }
                 }
                 D3D11_BLEND_DESC bd{};
+                bd.AlphaToCoverageEnable = desc.blend.alphaToCoverage ? TRUE : FALSE;
                 auto &rt = bd.RenderTarget[0];
                 rt.BlendEnable = desc.blend.enable;
                 rt.SrcBlend = blendFactor(desc.blend.srcColor);

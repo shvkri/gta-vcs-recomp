@@ -45,6 +45,7 @@ namespace rhi
         UsageRenderTarget = 1u << 1,
         UsageDepth = 1u << 2,
         UsageDynamic = 1u << 3, // rewritten by the CPU often (whole texture)
+        UsageStorage = 1u << 4,
     };
 
     struct TextureDesc
@@ -70,10 +71,24 @@ namespace rhi
 
     enum class BufferUsage : uint8_t
     {
-        Vertex,
-        Index,
-        Constant,
+        Vertex = 1u << 0,
+        Index = 1u << 1,
+        Constant = 1u << 2,
+        Storage = 1u << 3,
+        Indirect = 1u << 4,
     };
+    inline constexpr BufferUsage operator|(BufferUsage a, BufferUsage b)
+    {
+        return static_cast<BufferUsage>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+    }
+    inline constexpr BufferUsage operator&(BufferUsage a, BufferUsage b)
+    {
+        return static_cast<BufferUsage>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+    }
+    inline constexpr bool hasUsage(BufferUsage a, BufferUsage bit)
+    {
+        return (static_cast<uint8_t>(a) & static_cast<uint8_t>(bit)) != 0u;
+    }
 
     struct BufferDesc
     {
@@ -81,6 +96,7 @@ namespace rhi
         BufferUsage usage = BufferUsage::Vertex;
         bool dynamic = true; // rewritten by the CPU (whole buffer per update)
         const char *name = nullptr;
+        uint32_t elementStride = 0; // non-zero = Structured/RWStructured stride, 0 = ByteAddress
     };
 
     class Buffer
@@ -160,6 +176,7 @@ namespace rhi
         BlendFactor dstAlpha = BlendFactor::Zero;
         BlendOp alphaOp = BlendOp::Add;
         uint8_t writeMask = 0xF; // RGBA bits
+        bool alphaToCoverage = false;
     };
 
     enum class Compare : uint8_t
@@ -197,6 +214,8 @@ namespace rhi
         uint32_t semanticIndex = 0;
         VertexFormat format = VertexFormat::Float4;
         uint32_t offset = 0;
+        uint32_t inputSlot = 0;
+        bool instanceRate = false;
     };
 
     // Compiled shader for this device (D3D11 / D3D12: DXBC from fxc; Vulkan: SPIR-V from tools/hlsl_spirv.py).
@@ -218,6 +237,8 @@ namespace rhi
         bool scissor = false;
         bool depthClip = true; // false: depth outside 0..1 is not clipped (clip distances still apply)
         const char *name = nullptr;
+        uint32_t instanceStride = 0;
+        bool bindless = false;
     };
 
     class Pipeline
@@ -287,6 +308,26 @@ namespace rhi
         bool offscreen = false; // Vulkan: no swapchain, the back buffer is a texture (hidden windows: test runs)
     };
 
+    struct DeviceCapabilities
+    {
+        bool compute = false;
+        bool indirectCount = false;
+        bool bindlessTextures = false;
+        uint32_t maxBindlessTextures = 0;
+    };
+
+    struct ComputePipelineDesc
+    {
+        ShaderCode compute{};
+        const char *name = nullptr;
+    };
+
+    class ComputePipeline
+    {
+    public:
+        virtual ~ComputePipeline() = default;
+    };
+
     class Device
     {
     public:
@@ -294,6 +335,7 @@ namespace rhi
 
         virtual Backend backend() const = 0;
         virtual const std::string &adapterName() const = 0;
+        virtual DeviceCapabilities capabilities() const { return {}; }
 
         // ---- resources --------------------------------------------------------------------------------------------
         // `data`: initial contents, rows top-down, `rowPitch` bytes apart (0 = tightly packed).
@@ -329,6 +371,7 @@ namespace rhi
 
         virtual std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) = 0;
         virtual std::unique_ptr<Pipeline> createPipeline(const PipelineDesc &desc) = 0;
+        virtual std::unique_ptr<ComputePipeline> createComputePipeline(const ComputePipelineDesc &) { return nullptr; }
 
         // ---- drawing ----------------------------------------------------------------------------------------------
         // beginPass sets the viewport to the whole target and clears the scissor to it.
@@ -339,6 +382,7 @@ namespace rhi
         virtual void setBlendConstant(const float rgba[4]) = 0;
         virtual void setPipeline(Pipeline &pipeline) = 0;
         virtual void setVertexBuffer(Buffer &buffer, uint32_t offset = 0) = 0;
+        virtual void setVertexBufferSlot(uint32_t /*slot*/, Buffer * /*buf*/, uint32_t /*offset*/, uint32_t /*stride*/) {}
         virtual void setIndexBuffer(Buffer &buffer, bool uint32Indices) = 0;
         virtual void setTexture(uint32_t slot, Texture *texture, Sampler *sampler) = 0; // pixel shader
         virtual void setConstants(uint32_t slot, Buffer &buffer) = 0;                    // vertex + pixel shader
@@ -346,6 +390,18 @@ namespace rhi
         // the vertices `instanceCount` times; the vertex shader tells them apart by SV_InstanceID (0..instanceCount-1)
         virtual void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex = 0) = 0;
         virtual void drawIndexed(uint32_t indexCount, uint32_t firstIndex = 0, int32_t baseVertex = 0) = 0;
+        virtual void drawIndexedIndirectCount(Buffer &, uint64_t, Buffer &, uint64_t, uint32_t, uint32_t) {}
+
+        // ---- compute / storage / bindless (when capabilities() supports them) -------------------------------------
+        virtual void setComputePipeline(ComputePipeline *) {}
+        virtual void setComputeConstants(uint32_t, Buffer *) {}
+        virtual void setStorageBuffer(uint32_t, Buffer *, bool /*readOnly*/, uint64_t = 0, uint64_t = 0) {}
+        virtual void setGraphicsStorageBuffer(uint32_t, Buffer *, uint64_t = 0, uint64_t = 0) {}
+        virtual void setStorageTexture(uint32_t, Texture *, uint32_t /*mipLevel*/, bool /*readOnly*/) {}
+        virtual void dispatch(uint32_t, uint32_t, uint32_t) {}
+        virtual void uavBarrier(Buffer * = nullptr, Texture * = nullptr) {}
+        virtual uint32_t registerBindlessTexture(Texture *, Sampler * = nullptr) { return 0u; }
+        virtual void unregisterBindlessTexture(uint32_t) {}
 
         virtual void pushMarker(const char *name) = 0; // debugger / profiler annotations
         virtual void popMarker() = 0;
