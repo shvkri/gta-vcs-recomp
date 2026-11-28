@@ -482,12 +482,12 @@ Expected: `rhi_d3d12.cpp` builds cleanly with exit code `0`.
 
 ---
 
-### Task 4: Vulkan 1.2 Features, Set 1 `UPDATE_AFTER_BIND`, Compute/UAV & `vkCmdDrawIndexedIndirectCount` (`rhi_vulkan.cpp`)
+### Task 4: Vulkan 1.4/1.3, Set 1 `UPDATE_AFTER_BIND`, Compute/UAV & `vkCmdDrawIndexedIndirectCount` (`rhi_vulkan.cpp`) — DONE (`9cdcad1` -> `20c717a`, Reviewed & Approved)
 
 **Files:**
 - Modify: `D:/Games/vcs-agent/src/rhi/vulkan/rhi_vulkan.cpp`
 
-- [ ] **Step 1: Query & Enable Vulkan 1.2 Compute / Indexing / IndirectCount Capabilities**
+- [x] **Step 1: Query & Enable Vulkan 1.2 Compute / Indexing / IndirectCount Capabilities (+ Preferential Vulkan 1.4 Negotiation)**
 
 In `createDevice()` (`1594-1665`):
 - Read `have12` (`VkPhysicalDeviceVulkan12Features`):
@@ -497,7 +497,7 @@ In `createDevice()` (`1594-1665`):
   `m_caps.maxBindlessTextures = m_caps.bindlessTextures ? 4096u : 0u;`
 - Copy those enabled flags onto `f12`.
 
-- [ ] **Step 2: Pipeline Layouts (`Set 0` Push Descriptors <= 24, `Set 1` Bindless `UPDATE_AFTER_BIND`, Compute Layout)**
+- [x] **Step 2: Pipeline Layouts (`Set 0` Push Descriptors <= 24, `Set 1` Bindless `UPDATE_AFTER_BIND`, Compute Layout)**
 
 In `createLayout()`:
 - **Graphics `m_setLayout`** (`PUSH_DESCRIPTOR`):
@@ -518,7 +518,7 @@ In `createLayout()`:
 - Graphics `m_pipelineLayout`: `[m_setLayout, m_bindlessLayout]` (when bindless active, else `[m_setLayout]`).
 - Compute `m_computePipelineLayout`: `[m_computeSetLayout]`.
 
-- [ ] **Step 3: Implement `VkBuf` Storage/Indirect, Per-Mip `VkImageView`, `VkComputePipe`, Barriers, Bindless Registry & `vkCmdDrawIndexedIndirectCount`**
+- [x] **Step 3: Implement `VkBuf` Storage/Indirect, Per-Mip `VkImageView`, `VkComputePipe`, Barriers, Bindless Registry & `vkCmdDrawIndexedIndirectCount`**
 
 1. Add `VkComputePipe` holding `VkPipeline pipeline`.
 2. In `VkBuf::createBuffer` (`908-941`): replace `desc.usage ==` checks with `hasUsage(...)`, adding `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT` / `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`.
@@ -526,7 +526,7 @@ In `createLayout()`:
 4. In `variant()` (`2596-2636`): emit Stream 1 `VkVertexInputBindingDescription` (`VK_VERTEX_INPUT_RATE_INSTANCE`, `d.instanceStride`) when any `VertexAttribute` uses `inputSlot == 1`, and set `ms.alphaToCoverageEnable = d.blend.alphaToCoverage ? VK_TRUE : VK_FALSE;`.
 5. Implement `registerBindlessTexture` (writes `VkWriteDescriptorSet` onto `m_bindlessSet` binding `16` slot `id` + default sampler slot `32` index `0`), `unregisterBindlessTexture` (`kFrames`-deferred free-list return), `setComputePipeline`, `setComputeConstants`, `setStorageBuffer`, `setStorageTexture`, `dispatch` (`outsideRendering()`, `vkCmdBindPipeline(COMPUTE)`, `vkCmdPushDescriptorSetKHR(COMPUTE, ...)`, `vkCmdDispatch`), `uavBarrier` (`outsideRendering()`, `vkCmdPipelineBarrier2` with `COMPUTE_SHADER_BIT | DRAW_INDIRECT_BIT | ALL_GRAPHICS_BIT`), `setVertexBufferSlot`, and `drawIndexedIndirectCount` (binds Stream 1 VB + `m_bindlessSet` + Set 0 push descriptors `48..51` + `vkCmdDrawIndexedIndirectCount`).
 
-- [ ] **Step 4: Build & verify Vulkan compilation**
+- [x] **Step 4: Build & verify Vulkan compilation**
 
 Run: `python D:/Games/vcs-agent/tools/build.py --opt lto`
 Expected: `rhi_vulkan.cpp` builds clean with zero errors.

@@ -66,7 +66,7 @@ flowchart LR
   };
   ```
 - **D3D12 (`src/rhi/d3d12/rhi_d3d12.cpp`):** Enabled (`true`) when `D3D12_FEATURE_DATA_D3D12_OPTIONS.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2` (`RX 7700 XT` and all Tier-2/3 GPUs).
-- **Vulkan (`src/rhi/vulkan/rhi_vulkan.cpp`):** Enabled (`true`) when Vulkan 1.2+ exposes `drawIndirectCount`, `descriptorIndexing`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `descriptorBindingSampledImageUpdateAfterBind`, and `runtimeDescriptorArray`.
+- **Vulkan (`src/rhi/vulkan/rhi_vulkan.cpp`):** Preferential **Vulkan 1.4** (`VK_API_VERSION_1_4` + `VkPhysicalDeviceVulkan14Features::pushDescriptor` when instance & GPU support 1.4, retaining `VK_API_VERSION_1_3` fallback floor). Enabled (`true`) when Vulkan 1.2+ exposes `drawIndirectCount`, `descriptorIndexing`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`, `descriptorBindingSampledImageUpdateAfterBind`, and `runtimeDescriptorArray` within layout limits.
 - **D3D11 (`src/rhi/d3d11/rhi_d3d11.cpp`) & Tier-1 / `PS2X_GPU_DRIVEN=0`:** `gpuDriven() == false`; seamlessly runs the verified `1ba5c34` submission path (`SubmitNative` + `BufferPages` + `m_meshLru`).
 
 ---
