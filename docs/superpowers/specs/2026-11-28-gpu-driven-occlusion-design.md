@@ -81,28 +81,36 @@ flowchart LR
   - Support Shader Model `5_1` (`vs_5_1`, `ps_5_1`, `cs_5_1`) for GPU-driven/bindless shaders alongside existing `5_0` shaders.
 - Extend `tools/hlsl_spirv.py`:
   - Accept `"comp"` in `--stage`.
-  - Register binding convention in `space0` (`set = 0`, matching Vulkan push descriptors):
-    - `b0..b3` -> binding `0..3`
-    - `t0..t7` -> binding `16..23`
-    - `s0..s7` -> binding `32..39`
-    - `u0..u7` -> binding `48..55` (`RWByteAddressBuffer`, `RWStructuredBuffer`, `RWTexture2D`)
-  - Register binding convention in `space1` (`set = 1`, persistent bindless descriptor set):
-    - `t0` -> binding `0` (`Texture2D<float4> gBindless[4096] : register(t0, space1)`)
-    - `s0` -> binding `1` (`SamplerState gBindlessSamplers[16] : register(s0, space1)`)
-  - Note on Push Descriptors: `rhi_vulkan.cpp` builds Set 0 with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`, whose hardware limit (`maxPushDescriptors`) cannot hold 4,096 bindless descriptors. Keeping `space0` on Set 0 (`PushDescriptor`) and `space1` on Set 1 (`UPDATE_AFTER_BIND`) keeps Vulkan spec-compliant on all drivers.
-  - Note on `glslang` HLSL vs `NonUniform`: compiler checks on `glslang 11:16.6.0` confirm `cs_5_1` + bounded arrays (`Texture2D<float4> gBindless[4096] : register(t0, space1)`) compile cleanly on both `hlsl_dxbc.py` and `glslang`, while `glslang`'s HLSL frontend rejects `NonUniformResourceIndex(...)` / `nonuniformEXT(...)`. In M1, Vulkan bindless fragment indexing must therefore emit valid `NonUniform` SPIR-V semantics cleanly (via SPIR-V `NonUniform` decoration post-pass / DXC / GLSL `nonuniformEXT` wrapper or subgroup scalarization loop) alongside DXBC `ps_5_1` `NonUniformResourceIndex(tid)` so multi-draw indirect waves never exhibit divergent descriptor UB on RADV/AMD.
+  - Register binding convention in `space0` (`set = 0`, Vulkan push descriptors `<= 24` total per stage, compatible with `maxPushDescriptors == 32`):
+    - `b0..b3` -> Constant Buffers -> binding `0..3`
+    - `t0..t7` (`Texture2D`) -> `--shift-texture-binding 16` -> binding `16..23`
+    - `s0..s7` (`SamplerState`) -> `--shift-sampler-binding 32` -> binding `32..39`
+    - `u0..u3` (`RWStructuredBuffer`/`RWByteAddressBuffer`) -> `--shift-ssbo-binding 40` -> binding `40..43`
+    - `t8..t11` (`StructuredBuffer`/`ByteAddressBuffer`) -> `--shift-ssbo-binding 40` -> binding `48..51` (read-only storage in both Graphics & Compute)
+    - `u8..u11` (`RWTexture2D`) -> `--shift-image-binding 48` -> binding `56..59` (Compute only, e.g. Hi-Z pyramid mips)
+  - Register binding convention in `space1` (`set = 1`, persistent `UPDATE_AFTER_BIND` descriptor set):
+    - `t0, space1` (`Texture2D<float4> gBindless[4096]`) -> binding `16`
+    - `s0, space1` (`SamplerState gBindlessSamplers[16]`) -> binding `32`
+  - Note on Push Descriptors: `rhi_vulkan.cpp` builds Set 0 with `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR`, whose hardware limit (`maxPushDescriptors`, often `32`) cannot hold 4,096 bindless descriptors. Keeping Graphics Set 0 at `24` push descriptors (`b0..b3`, `t0..t7`, `s0..s7`, `t8..t11`) and Compute Set 0 at `24` push descriptors (`b0..b3`, `t0..t3`, `s0..s3`, `u0..u3`, `t8..t11`, `u8..u11`), while placing `space1` on Set 1 (`UPDATE_AFTER_BIND`), is spec-compliant on all drivers.
+  - Note on `glslang` HLSL vs `NonUniform`: compiler checks on `glslang 11:16.6.0` confirm `cs_5_1` + bounded arrays (`Texture2D<float4> gBindless[4096] : register(t0, space1)`) compile cleanly under `--spirv-val`, while `glslang`'s HLSL frontend rejects `NonUniformResourceIndex(...)` / `nonuniformEXT(...)`. In M1, `tools/hlsl_spirv.py` adds SPIR-V `NonUniform` (`SPV_EXT_descriptor_indexing`) decoration patching on Set 1 `AccessChain` / load instructions alongside DXBC `ps_5_1` `NonUniformResourceIndex(tid)` so multi-draw indirect waves never exhibit divergent descriptor UB on RADV/AMD.
 
 #### RHI Interface (`src/rhi/rhi.h`)
-- Extend `BufferUsage` to composable bitflags (`Vertex = 1`, `Index = 2`, `Constant = 4`, `Storage = 8`, `Indirect = 16`, `Structured = 32` via `elementStride` on `BufferDesc`).
+- Extend `BufferUsage` to composable bitflags (`Vertex = 1`, `Index = 2`, `Constant = 4`, `Storage = 8`, `Indirect = 16`), with `uint32_t elementStride = 0` on `BufferDesc` distinguishing `Structured` vs raw `ByteAddress` buffers.
 - Extend `TextureUsage` with `UsageStorage = 1 << 4`.
 - Extend `BlendState` with `bool alphaToCoverage = false;` (for MSAA foliage cutout).
-- Add `ComputePipelineDesc`, `ComputePipeline` resource, and `Device` methods:
+- Extend `VertexAttribute` with `uint32_t inputSlot = 0; bool instanceRate = false;` and `PipelineDesc` with `uint32_t instanceStride = 0; bool bindless = false;`.
+- Add `ComputePipelineDesc`, `ComputePipeline` resource, and `Device` methods (default no-op / empty on D3D11 & Null):
+  - `capabilities()` (`DeviceCapabilities`)
   - `createComputePipeline(const ComputePipelineDesc&)`
-  - `setComputePipeline(ComputePipeline&)`
+  - `setComputePipeline(ComputePipeline*)`
+  - `setComputeConstants(uint32_t slot, Buffer* buf)`
   - `setStorageBuffer(uint32_t slot, Buffer* buf, bool readOnly, uint64_t offset = 0, uint64_t size = 0)`
+  - `setGraphicsStorageBuffer(uint32_t slot, Buffer* buf, uint64_t offset = 0, uint64_t size = 0)`
   - `setStorageTexture(uint32_t slot, Texture* tex, uint32_t mipLevel, bool readOnly)`
   - `dispatch(uint32_t groupX, uint32_t groupY, uint32_t groupZ)`
   - `uavBarrier(Buffer* buf = nullptr, Texture* tex = nullptr)` (flushes compute write -> compute/indirect/graphics read hazards cleanly)
+  - `registerBindlessTexture(Texture* tex, Sampler* sampler = nullptr)` / `unregisterBindlessTexture(uint32_t slot)`
+  - `setVertexBufferSlot(uint32_t slot, Buffer* buf, uint32_t offset, uint32_t stride)`
   - `drawIndexedIndirectCount(Buffer& argBuf, uint64_t argOffset, Buffer& countBuf, uint64_t countOffset, uint32_t maxDraws, uint32_t stride)`
 
 #### Portable Per-Draw `ChunkID` Passing Across D3D12 & Vulkan (`20B` Indirect Args)
