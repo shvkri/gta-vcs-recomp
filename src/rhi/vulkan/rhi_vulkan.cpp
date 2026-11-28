@@ -1103,9 +1103,12 @@ namespace rhi
                     markBoundDirty();
                     return;
                 }
+                if (!m_recording)
+                    return;
                 outsideRendering();
-                memoryBarrier(m_cmd, kBufferReaders, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                              VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                memoryBarrier(m_cmd, kBufferReaders | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 copyToBuffer(m_cmd, b, data, size);
                 memoryBarrier(m_cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
             }
@@ -1475,12 +1478,34 @@ namespace rhi
             {
                 if (!m_computePipeline || !m_computePipeline->pipeline || !groupX || !groupY || !groupZ || !m_recording)
                     return;
-                if (m_inPass)
-                    endPassInternal();
 
                 auto roTexReadable = [](const VkTexture *t) {
                     return t && t->samples == VK_SAMPLE_COUNT_1_BIT && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
                 };
+                for (uint32_t i = 0; i < kStorageSlots; ++i)
+                {
+                    VkTexture *roTex = m_computeRoTex[i].tex;
+                    const uint32_t roMip = m_computeRoTex[i].mip;
+                    if (!roTexReadable(roTex) || (roMip != ~0u && roMip >= roTex->mips))
+                        continue;
+                    for (uint32_t j = 0; j < kStorageSlots; ++j)
+                    {
+                        VkTexture *rwTex = m_computeRwTex[j].tex;
+                        const uint32_t rwMip = m_computeRwTex[j].mip;
+                        if (rwTex == roTex && (rwTex->desc().usage & UsageStorage) && rwMip < rwTex->mips &&
+                            (roMip == ~0u || rwMip == roMip))
+                        {
+                            std::fprintf(stderr,
+                                         "[rhi] vulkan dispatch: same texture subresource bound to SRV and UAV ('%s')\n",
+                                         roTex->desc().name ? roTex->desc().name : "?");
+                            return;
+                        }
+                    }
+                }
+
+                if (m_inPass)
+                    endPassInternal();
+
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
                     if (VkTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
@@ -1704,7 +1729,8 @@ namespace rhi
 
             void unregisterBindlessTexture(uint32_t slot) override
             {
-                if (!m_caps.bindlessTextures || slot == 0u || slot >= kMaxBindless || !m_bindlessActive[slot])
+                if (!m_caps.bindlessTextures || m_bindlessActive.empty() || slot == 0u || slot >= kMaxBindless ||
+                    !m_bindlessActive[slot])
                     return;
                 m_bindlessActive[slot] = false;
                 if (VkTexture *t = m_bindlessSlots[slot])
@@ -2100,28 +2126,29 @@ namespace rhi
                     missing = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
                     return false;
                 }
+                VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+                VkPhysicalDeviceVulkan14Features f14Query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+                if (devSupports14)
+                    f13.pNext = &f14Query;
+                VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                f2.pNext = &f13;
+                vkGetPhysicalDeviceFeatures2(device, &f2);
+                const bool hasPush14 = devSupports14 && f14Query.pushDescriptor;
+                if (!hasPushExt && !hasPush14)
+                {
+                    missing = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+                    return false;
+                }
                 VkPhysicalDevicePushDescriptorPropertiesKHR pushProps{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
                 VkPhysicalDeviceVulkan14Properties props14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES};
                 VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-                p2.pNext = devSupports14 ? static_cast<void *>(&props14) : static_cast<void *>(&pushProps);
+                p2.pNext = hasPush14 ? static_cast<void *>(&props14) : static_cast<void *>(&pushProps);
                 vkGetPhysicalDeviceProperties2(device, &p2);
-                const uint32_t maxPushDesc = devSupports14 ? props14.maxPushDescriptors : pushProps.maxPushDescriptors;
+                const uint32_t maxPushDesc = hasPush14 ? props14.maxPushDescriptors : pushProps.maxPushDescriptors;
                 if (maxPushDesc < 24u)
                 {
                     missing = "maxPushDescriptors >= 24";
-                    return false;
-                }
-                VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-                VkPhysicalDeviceVulkan14Features f14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
-                if (devSupports14)
-                    f13.pNext = &f14;
-                VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-                f2.pNext = &f13;
-                vkGetPhysicalDeviceFeatures2(device, &f2);
-                if (!hasPushExt && !f14.pushDescriptor)
-                {
-                    missing = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
                     return false;
                 }
                 if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation || !f2.features.dualSrcBlend ||
@@ -2230,11 +2257,6 @@ namespace rhi
                 if (m_apiVersion >= VK_API_VERSION_1_4)
                 {
                     f14.pushDescriptor = have14.pushDescriptor;
-                    f14.maintenance5 = have14.maintenance5;
-                    f14.maintenance6 = have14.maintenance6;
-                    f14.dynamicRenderingLocalRead = have14.dynamicRenderingLocalRead;
-                    f14.indexTypeUint8 = have14.indexTypeUint8;
-                    f14.shaderFloatControls2 = have14.shaderFloatControls2;
                     *enableTail = &f14;
                     enableTail = &f14.pNext;
                 }
@@ -2325,7 +2347,9 @@ namespace rhi
                         {kTextureBinding + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_VERTEX_BIT,
                          nullptr});
                 for (uint32_t i = 0; i < kTextureSlots; ++i)
-                    gfxBindings.push_back({kSamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+                    gfxBindings.push_back(
+                        {kSamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, 1,
+                         VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_VERTEX_BIT, nullptr});
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                     gfxBindings.push_back(
                         {kRoBufferBinding + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
@@ -3145,14 +3169,23 @@ namespace rhi
                     return false;
                 for (uint32_t s = 0; s < 2u; ++s)
                 {
-                    if (m_vbSlots[s].buffer && m_vbSlots[s].stride != 0u && m_pipeline->slotUsed[s])
+                    if (const VkBuf *b = m_vbSlots[s].buffer)
                     {
-                        const uint32_t expected = (s == 0u) ? m_pipeline->desc.stride : m_pipeline->desc.instanceStride;
-                        if (m_vbSlots[s].stride != expected)
+                        if (!b->desc().dynamic && (!hasUsage(b->desc().usage, BufferUsage::Vertex) || b->buffer == VK_NULL_HANDLE))
                         {
-                            std::fprintf(stderr, "[rhi] vertex buffer slot %u stride %u != pipeline stride %u\n",
-                                         s, m_vbSlots[s].stride, expected);
+                            std::fprintf(stderr, "[rhi] vulkan vertex buffer '%s' missing BufferUsage::Vertex\n",
+                                         b->desc().name ? b->desc().name : "?");
                             return false;
+                        }
+                        if (m_vbSlots[s].stride != 0u && m_pipeline->slotUsed[s])
+                        {
+                            const uint32_t expected = (s == 0u) ? m_pipeline->desc.stride : m_pipeline->desc.instanceStride;
+                            if (m_vbSlots[s].stride != expected)
+                            {
+                                std::fprintf(stderr, "[rhi] vertex buffer slot %u stride %u != pipeline stride %u\n",
+                                             s, m_vbSlots[s].stride, expected);
+                                return false;
+                            }
                         }
                     }
                 }
@@ -3511,6 +3544,9 @@ namespace rhi
                     if (found != m_sharedPipelines.end())
                     {
                         p.variants[key] = found->second;
+                        m_lastVariantPipe = &p;
+                        m_lastVariantKey = key;
+                        m_lastVariantPso = found->second;
                         return found->second;
                     }
                 }
