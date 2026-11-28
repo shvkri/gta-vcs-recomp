@@ -28,6 +28,9 @@ namespace render
         rhi::ShaderCode litInstVS;    // litVS instanced: per-instance matrices and lights (the distant proxies)
         rhi::ShaderCode dropletsVS;   // pre-HUD screen-space lens water droplets (gs_hw.cpp)
         rhi::ShaderCode dropletsPS;
+        rhi::ShaderCode gpuSelfTestCS; // M1 compute->indirect GPU self-test (shaders/gpu_selftest.hlsl)
+        rhi::ShaderCode gpuSelfTestVS;
+        rhi::ShaderCode gpuSelfTestPS;
     };
 
     // The backend's shaders (empty for the null backend, which never runs them).

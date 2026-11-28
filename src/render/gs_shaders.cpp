@@ -2,7 +2,7 @@
 // tools/hlsl_spirv.py (shaders/spirv).
 #include "render/gs_shaders.h"
 
-#if defined(VCS_HAVE_D3D11)
+#if defined(VCS_HAVE_D3D11) || defined(VCS_HAVE_D3D12)
 using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/gs_draw_vs.h"
 #include "dxbc/gs_world_vs.h"
@@ -50,6 +50,9 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/gs_draw_ps6_dual_noz.h"
 #include "dxbc/gs_draw_ps7_noz.h"
 #include "dxbc/gs_draw_ps7_dual_noz.h"
+#include "dxbc/gpu_selftest_cs.h"
+#include "dxbc/gpu_selftest_vs.h"
+#include "dxbc/gpu_selftest_ps.h"
 #endif
 #if defined(VCS_HAVE_VULKAN)
 #include "spirv/gs_draw_vs.h"
@@ -98,13 +101,16 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gs_draw_ps6_dual_noz.h"
 #include "spirv/gs_draw_ps7_noz.h"
 #include "spirv/gs_draw_ps7_dual_noz.h"
+#include "spirv/gpu_selftest_cs.h"
+#include "spirv/gpu_selftest_vs.h"
+#include "spirv/gpu_selftest_ps.h"
 #endif
 
 namespace render
 {
     const GsShaders &gsShaders(rhi::Backend backend)
     {
-#if defined(VCS_HAVE_D3D11)
+#if defined(VCS_HAVE_D3D11) || defined(VCS_HAVE_D3D12)
         static const GsShaders dxbc{
             {kGsDrawVS, sizeof(kGsDrawVS)},
             {kGsWorldVS, sizeof(kGsWorldVS)},
@@ -140,6 +146,9 @@ namespace render
             {kGsLitInstVS, sizeof(kGsLitInstVS)},
             {kDropletsVS, sizeof(kDropletsVS)},
             {kDropletsPS, sizeof(kDropletsPS)},
+            {kGpuSelfTestCS, sizeof(kGpuSelfTestCS)},
+            {kGpuSelfTestVS, sizeof(kGpuSelfTestVS)},
+            {kGpuSelfTestPS, sizeof(kGpuSelfTestPS)},
         };
         if (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12) // (DXBC runs on D3D12 as it is)
             return dxbc;
@@ -180,6 +189,9 @@ namespace render
             {kGsLitInstVS_spv, sizeof(kGsLitInstVS_spv)},
             {kDropletsVS_spv, sizeof(kDropletsVS_spv)},
             {kDropletsPS_spv, sizeof(kDropletsPS_spv)},
+            {kGpuSelfTestCS_spv, sizeof(kGpuSelfTestCS_spv)},
+            {kGpuSelfTestVS_spv, sizeof(kGpuSelfTestVS_spv)},
+            {kGpuSelfTestPS_spv, sizeof(kGpuSelfTestPS_spv)},
         };
         if (backend == rhi::Backend::Vulkan)
             return spirv;
