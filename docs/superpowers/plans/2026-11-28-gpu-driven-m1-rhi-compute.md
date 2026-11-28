@@ -6,7 +6,9 @@
 
 **Architecture:** Extend [src/rhi/rhi.h](file:///D:/Games/vcs-agent/src/rhi/rhi.h) with composable `BufferUsage` bitflags, `TextureUsage::UsageStorage`, `DeviceCapabilities`, `ComputePipeline`, UAV barriers, Set 1 bindless texture registration, Stream 1 per-instance vertex attributes, and `drawIndexedIndirectCount`. Implement all new paths across D3D12 (`rhi_d3d12.cpp`, adding windowless `m_offscreen` support) and Vulkan (`rhi_vulkan.cpp`, separating Set 0 push descriptors `<= 24` bindings from Set 1 `UPDATE_AFTER_BIND`), keeping D3D11 (`rhi_d3d11.cpp`) and `NullDevice` untouched as safe fallbacks (`capabilities().compute == false`).
 
-**Tech Stack:** C++20, D3D12 (`d3d12.h`, `d3dcompiler_47` SM 5.1), Vulkan 1.3 (`volk`, `VMA`, `VkPhysicalDeviceVulkan12Features`), CMake, `tools/hlsl_dxbc.py`, `tools/hlsl_spirv.py` (`glslang 11:16.6.0`), ThinLTO (`tools/build.py --opt lto`).
+**Tech Stack:** C++20, D3D12 (`d3d12.h`, `d3dcompiler_47` SM 5.1), Vulkan 1.4 preferencial / fallback 1.3 (`volk`, `VMA`, `VkPhysicalDeviceVulkan12Features` / `VkPhysicalDeviceVulkan14Features`), CMake, `tools/hlsl_dxbc.py`, `tools/hlsl_spirv.py` (`glslang 11:16.6.0`), ThinLTO (`tools/build.py --opt lto`).
+
+**Status (2026-11-28):** **DONE** — Tasks 1–5 e revisão cumulativa final aprovadas em `exp/native-cxx` (commits `6c96b9e`..`80746b4`). Verificado com ThinLTO, `VCS_SELFTEST=1` + `PS2X_RHI_DEBUG=1` (`[selftest] 0 failure(s)`, D3D12 Debug Layer e Vulkan 1.4 RX 7700 XT) e `cutscene_check.py` (`PASS`). Observação de ambiente: `VK_LAYER_KHRONOS_validation` não está instalada neste host Windows, portanto a validação Vulkan de camadas permanece pendente de execução em máquina com Vulkan SDK instalado.
 
 **Scope Note:** This is Plan 1 of 4 covering **Milestone 1** from [2026-11-28-gpu-driven-occlusion-design.md](file:///D:/Games/vcs-agent/docs/superpowers/specs/2026-11-28-gpu-driven-occlusion-design.md). Subsequent plans cover M2 (`WorldArena` + GPU Clipping/`GON_C3`), M3 (Two-Pass Reversed-Z Hi-Z Occlusion Culling), and M4 (GPU Skinning, Foliage A2C & Coronas) after M1 builds cleanly and passes hardware validation.
 
@@ -533,12 +535,12 @@ Expected: `rhi_vulkan.cpp` builds clean with zero errors.
 
 ---
 
-### Task 5: End-to-End GPU Compute -> Indirect Self-Test (`src/debug/selftest.cpp`)
+### Task 5: End-to-End GPU Compute -> Indirect Self-Test (`src/debug/selftest.cpp`) — DONE (`2725698` -> `80746b4`, Revisado e Aprovado)
 
 **Files:**
-- Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp:1-20, 325-335`
+- Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp:1-20, 245-403` (e endurecido em `bf472ca` junto de `src/render/shaders/gpu_selftest.hlsl`, `src/rhi/d3d12/rhi_d3d12.cpp` e `src/rhi/vulkan/rhi_vulkan.cpp`; correções finais de concorrência/unbind em `80746b4`)
 
-- [ ] **Step 1: Add `checkGpuComputeIndirect()` inside `vcs::runSelfTest` (`src/debug/selftest.cpp`)**
+- [x] **Step 1: Add `checkGpuComputeIndirect()` inside `vcs::runSelfTest` (`src/debug/selftest.cpp`)**
 
 Include `"rhi/rhi.h"` and `"render/gs_shaders.h"`, then implement `checkGpuComputeIndirect()` called before the summary line in `runSelfTest()`:
 
@@ -649,20 +651,17 @@ Include `"rhi/rhi.h"` and `"render/gs_shaders.h"`, then implement `checkGpuCompu
         }
 ```
 
-- [ ] **Step 2: Run full compilation + `VCS_SELFTEST=1` + `PS2X_RHI_DEBUG=1` + `cutscene_check.py`**
+- [x] **Step 2: Run full compilation + `VCS_SELFTEST=1` + `PS2X_RHI_DEBUG=1` + `cutscene_check.py`**
 
-Run:
-1. `python D:/Games/vcs-agent/tools/build.py --opt lto`
-2. Python `rig.Game.start(save=None, name='selftest_m1', env={'VCS_SELFTEST': '1', 'PS2X_RHI_DEBUG': '1'})` waiting for `failure(s)` in log -> assert `[selftest] 0 failure(s)` and `[rhi] ... error` absent!
-3. `python D:/Games/vcs-agent/tools/cutscene_check.py D:/Games/vcs-agent-build/run/cutscene_m1`
+Verificado em `80746b4`:
+1. `python D:/Games/vcs-agent/tools/build.py --opt lto` -> exit `0` (`vcs.exe` ThinLTO).
+2. `VCS_SELFTEST=1` + `PS2X_RHI_DEBUG=1` (`D:/Games/vcs-agent-build/run/selftest_verified.err.log`):
+   - `[selftest] ok   gpu compute->indirect (D3D12): rgba=(128,128,64,255) slot=1` (0 erros/avisos da camada de debug D3D12)
+   - `[rhi] Vulkan 1.4 on AMD Radeon RX 7700 XT (AMD proprietary driver 26.10.1 (LLPC))`
+   - `[selftest] ok   gpu compute->indirect (Vulkan): rgba=(128,128,64,255) slot=1` (`[rhi] Vulkan validation layer not installed (vulkan-validationlayers)`)
+   - `[selftest] 0 failure(s)`
+3. `python D:/Games/vcs-agent/tools/cutscene_check.py D:/Games/vcs-agent-build/run/cutscene_review_m1_final` -> `PASS: the sky band from black to 151, its largest step between frames 18 (at most 45)`.
 
-Expected: Build OK, `[selftest] 0 failure(s)`, `cutscene_check` PASS, zero D3D12/Vulkan validation errors.
+- [x] **Step 3: Commit Milestone 1 cleanly on `exp/native-cxx`**
 
-- [ ] **Step 3: Commit Milestone 1 cleanly on `exp/native-cxx`**
-
-Run:
-```powershell
-git -C D:/Games/vcs-agent add tools/hlsl_spirv.py src/render/ src/rhi/ src/debug/selftest.cpp
-git -C D:/Games/vcs-agent diff --cached --check
-git -C D:/Games/vcs-agent commit -m "M1: RHI Compute, Storage/UAV, Bindless Set 1 e ExecuteIndirect (D3D12 + Vulkan)"
-```
+Commits de código do Milestone 1 em `exp/native-cxx`: `6c96b9e`, `c56867c` (Task 1), `acf03b7`, `0084f63` (Task 2), `362586e`, `7623d97` (Task 3), `9cdcad1`, `2528d86`, `20c717a` (Task 4), `2725698` (Task 5), `bf472ca`, `80746b4` (correções da revisão cumulativa final).
