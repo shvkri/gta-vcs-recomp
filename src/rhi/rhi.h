@@ -45,7 +45,7 @@ namespace rhi
         UsageRenderTarget = 1u << 1,
         UsageDepth = 1u << 2,
         UsageDynamic = 1u << 3, // rewritten by the CPU often (whole texture)
-        UsageStorage = 1u << 4,
+        UsageStorage = 1u << 4, // compute UAV (RWTexture2D): single-sampled, non-depth, non-dynamic, uncompressed formats
     };
 
     struct TextureDesc
@@ -77,24 +77,42 @@ namespace rhi
         Storage = 1u << 3,
         Indirect = 1u << 4,
     };
-    inline constexpr BufferUsage operator|(BufferUsage a, BufferUsage b)
+    inline constexpr BufferUsage operator|(BufferUsage a, BufferUsage b) noexcept
     {
         return static_cast<BufferUsage>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
     }
-    inline constexpr BufferUsage operator&(BufferUsage a, BufferUsage b)
+    inline constexpr BufferUsage operator&(BufferUsage a, BufferUsage b) noexcept
     {
         return static_cast<BufferUsage>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
     }
-    inline constexpr bool hasUsage(BufferUsage a, BufferUsage bit)
+    inline constexpr BufferUsage operator~(BufferUsage a) noexcept
     {
-        return (static_cast<uint8_t>(a) & static_cast<uint8_t>(bit)) != 0u;
+        return static_cast<BufferUsage>(~static_cast<uint8_t>(a));
     }
+    inline constexpr BufferUsage &operator|=(BufferUsage &a, BufferUsage b) noexcept
+    {
+        return a = a | b;
+    }
+    inline constexpr BufferUsage &operator&=(BufferUsage &a, BufferUsage b) noexcept
+    {
+        return a = a & b;
+    }
+    inline constexpr bool hasUsage(BufferUsage a, BufferUsage mask) noexcept
+    {
+        return (static_cast<uint8_t>(a) & static_cast<uint8_t>(mask)) != 0u;
+    }
+    static_assert(hasUsage(BufferUsage::Vertex | BufferUsage::Index, BufferUsage::Index));
+    static_assert(!hasUsage(BufferUsage::Vertex | BufferUsage::Index, BufferUsage::Constant));
+    static_assert(hasUsage(BufferUsage::Storage, BufferUsage::Storage));
+    static_assert(!hasUsage((BufferUsage::Vertex | BufferUsage::Storage) & ~BufferUsage::Storage, BufferUsage::Storage));
 
+    // Buffer creation parameters. GPU-written Storage or Indirect buffers MUST set `dynamic = false` (backends reject
+    // `Indirect` with `dynamic = true` and any unsupported `Storage` + `dynamic` combination cleanly).
     struct BufferDesc
     {
         size_t size = 0;
         BufferUsage usage = BufferUsage::Vertex;
-        bool dynamic = true; // rewritten by the CPU (whole buffer per update)
+        bool dynamic = true; // CPU-written (whole buffer per update); MUST be false for GPU-written Storage / Indirect
         const char *name = nullptr;
         uint32_t elementStride = 0; // non-zero = Structured/RWStructured stride, 0 = ByteAddress
     };
@@ -335,6 +353,7 @@ namespace rhi
 
         virtual Backend backend() const = 0;
         virtual const std::string &adapterName() const = 0;
+        // Returns optional GPU-driven feature capabilities (D3D11 and Null report all false / 0).
         virtual DeviceCapabilities capabilities() const { return {}; }
 
         // ---- resources --------------------------------------------------------------------------------------------
@@ -371,7 +390,12 @@ namespace rhi
 
         virtual std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) = 0;
         virtual std::unique_ptr<Pipeline> createPipeline(const PipelineDesc &desc) = 0;
-        virtual std::unique_ptr<ComputePipeline> createComputePipeline(const ComputePipelineDesc &) { return nullptr; }
+        // Creates a compute pipeline from compiled SM 5.1 DXBC / SPIR-V bytecode; returns nullptr if unsupported or invalid.
+        virtual std::unique_ptr<ComputePipeline> createComputePipeline(const ComputePipelineDesc &desc)
+        {
+            (void)desc;
+            return nullptr;
+        }
 
         // ---- drawing ----------------------------------------------------------------------------------------------
         // beginPass sets the viewport to the whole target and clears the scissor to it.
@@ -382,7 +406,16 @@ namespace rhi
         virtual void setBlendConstant(const float rgba[4]) = 0;
         virtual void setPipeline(Pipeline &pipeline) = 0;
         virtual void setVertexBuffer(Buffer &buffer, uint32_t offset = 0) = 0;
-        virtual void setVertexBufferSlot(uint32_t /*slot*/, Buffer * /*buf*/, uint32_t /*offset*/, uint32_t /*stride*/) {}
+        // Binds a vertex buffer to input `slot` (0..1); `slot == 0` aliases `setVertexBuffer(*buffer, offset)`.
+        // `buffer == nullptr` unbinds the slot. `stride == 0` uses the pipeline slot stride (`PipelineDesc::stride` /
+        // `instanceStride`); non-zero must match the bound pipeline's slot stride on Vulkan.
+        virtual void setVertexBufferSlot(uint32_t slot, Buffer *buffer, uint32_t offset = 0, uint32_t stride = 0)
+        {
+            (void)slot;
+            (void)buffer;
+            (void)offset;
+            (void)stride;
+        }
         virtual void setIndexBuffer(Buffer &buffer, bool uint32Indices) = 0;
         virtual void setTexture(uint32_t slot, Texture *texture, Sampler *sampler) = 0; // pixel shader
         virtual void setConstants(uint32_t slot, Buffer &buffer) = 0;                    // vertex + pixel shader
@@ -390,18 +423,84 @@ namespace rhi
         // the vertices `instanceCount` times; the vertex shader tells them apart by SV_InstanceID (0..instanceCount-1)
         virtual void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex = 0) = 0;
         virtual void drawIndexed(uint32_t indexCount, uint32_t firstIndex = 0, int32_t baseVertex = 0) = 0;
-        virtual void drawIndexedIndirectCount(Buffer &, uint64_t, Buffer &, uint64_t, uint32_t, uint32_t) {}
+        // Executes indirect indexed draws with GPU-supplied count inside an active `beginPass`/`endPass` with bound
+        // `Pipeline` and `IndexBuffer`. `argBuffer` & `countBuffer` require `BufferUsage::Indirect` (`dynamic = false`);
+        // offsets must be 4-byte aligned; `stride == 20` (`DrawIndexedArguments`); GPU count must be <= `maxDraws`.
+        virtual void drawIndexedIndirectCount(Buffer &argBuffer, uint64_t argOffset, Buffer &countBuffer, uint64_t countOffset,
+                                              uint32_t maxDraws, uint32_t stride)
+        {
+            (void)argBuffer;
+            (void)argOffset;
+            (void)countBuffer;
+            (void)countOffset;
+            (void)maxDraws;
+            (void)stride;
+        }
 
         // ---- compute / storage / bindless (when capabilities() supports them) -------------------------------------
-        virtual void setComputePipeline(ComputePipeline *) {}
-        virtual void setComputeConstants(uint32_t, Buffer *) {}
-        virtual void setStorageBuffer(uint32_t, Buffer *, bool /*readOnly*/, uint64_t = 0, uint64_t = 0) {}
-        virtual void setGraphicsStorageBuffer(uint32_t, Buffer *, uint64_t = 0, uint64_t = 0) {}
-        virtual void setStorageTexture(uint32_t, Texture *, uint32_t /*mipLevel*/, bool /*readOnly*/) {}
-        virtual void dispatch(uint32_t, uint32_t, uint32_t) {}
-        virtual void uavBarrier(Buffer * = nullptr, Texture * = nullptr) {}
-        virtual uint32_t registerBindlessTexture(Texture *, Sampler * = nullptr) { return 0u; }
-        virtual void unregisterBindlessTexture(uint32_t) {}
+        // Binds a compute pipeline (or nullptr to clear).
+        virtual void setComputePipeline(ComputePipeline *pipeline) { (void)pipeline; }
+        // Binds a constant buffer to compute slots `b0..b3` (`slot < 4`).
+        virtual void setComputeConstants(uint32_t slot, Buffer *buffer)
+        {
+            (void)slot;
+            (void)buffer;
+        }
+        // Binds a storage buffer for compute (`slot` 0..3): `readOnly == false` binds `u0..u3` (SPIR-V 40..43),
+        // `readOnly == true` binds `t8..t11` (SPIR-V 48..51); `size == 0` covers `buffer->desc().size - offset`.
+        virtual void setStorageBuffer(uint32_t slot, Buffer *buffer, bool readOnly, uint64_t offset = 0, uint64_t size = 0)
+        {
+            (void)slot;
+            (void)buffer;
+            (void)readOnly;
+            (void)offset;
+            (void)size;
+        }
+        // Binds a read-only storage buffer (`slot` 0..3 -> `t8..t11`, SPIR-V 48..51) for the active graphics pass;
+        // `size == 0` covers `buffer->desc().size - offset`.
+        virtual void setGraphicsStorageBuffer(uint32_t slot, Buffer *buffer, uint64_t offset = 0, uint64_t size = 0)
+        {
+            (void)slot;
+            (void)buffer;
+            (void)offset;
+            (void)size;
+        }
+        // Binds a storage texture for compute (`slot` 0..3): `readOnly == false` binds `u8..u11` (`RWTexture2D` single
+        // `mipLevel`, SPIR-V 56..59, requires `UsageStorage`); `readOnly == true` binds `t0..t3` (compute `Texture2D`
+        // SRV of `mipLevel`, or all mips when `mipLevel == ~0u`, SPIR-V 16..19).
+        virtual void setStorageTexture(uint32_t slot, Texture *texture, uint32_t mipLevel, bool readOnly)
+        {
+            (void)slot;
+            (void)texture;
+            (void)mipLevel;
+            (void)readOnly;
+        }
+        // Dispatches `groupX * groupY * groupZ` thread groups. Must execute outside active graphics passes (if a pass
+        // is active, backends end it cleanly before dispatching so D3D12 and Vulkan share identical pass state).
+        virtual void dispatch(uint32_t groupX, uint32_t groupY, uint32_t groupZ)
+        {
+            (void)groupX;
+            (void)groupY;
+            (void)groupZ;
+        }
+        // Inserts a UAV / compute-to-next-consumer barrier for `buffer`/`texture` (or global when both are null). Must
+        // execute outside active graphics passes (if a pass is active, backends end it cleanly before issuing barriers).
+        virtual void uavBarrier(Buffer *buffer = nullptr, Texture *texture = nullptr)
+        {
+            (void)buffer;
+            (void)texture;
+        }
+        // Registers a non-owning texture reference in the bindless table (valid slots >= 1; returns 0u on failure or
+        // unsupported). `texture` must remain valid until `unregisterBindlessTexture(slot)`. `sampler` is optional
+        // (shaders sample via Set 1 `gBindlessSamplers`).
+        virtual uint32_t registerBindlessTexture(Texture *texture, Sampler *sampler = nullptr)
+        {
+            (void)texture;
+            (void)sampler;
+            return 0u;
+        }
+        // Unregisters a bindless slot previously returned by `registerBindlessTexture` (0u is ignored).
+        virtual void unregisterBindlessTexture(uint32_t slot) { (void)slot; }
 
         virtual void pushMarker(const char *name) = 0; // debugger / profiler annotations
         virtual void popMarker() = 0;
