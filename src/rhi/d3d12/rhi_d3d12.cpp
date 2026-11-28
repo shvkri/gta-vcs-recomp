@@ -1173,6 +1173,8 @@ namespace rhi
                 m_core->startReaper();
                 m_core->staging.prewarm(device);
                 m_core->textureHeaps.prewarm(device);
+                ensureNullViewTable();
+                ensureNullGfxStorageTable();
                 beginFrame();
                 if (m_offscreen && !makeOffscreenBack())
                 {
@@ -1192,6 +1194,7 @@ namespace rhi
                     submit(false);
                 }
                 waitIdle();
+                printDebugMessages();
                 m_offscreenBack.reset();
                 m_core->alive = false;
                 m_core->unbind = nullptr;
@@ -1764,12 +1767,16 @@ namespace rhi
                 if (!hasUsage(ab.desc().usage, BufferUsage::Indirect) || !hasUsage(cb.desc().usage, BufferUsage::Indirect) ||
                     !ab.ownedResource || !cb.ownedResource)
                     return;
-                if (argOffset + sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) > ab.bytes || countOffset + 4ull > cb.bytes)
+                const uint64_t argSpan = uint64_t(maxDraws) * stride;
+                if (argOffset > ab.bytes || argSpan > ab.bytes - argOffset ||
+                    countOffset > cb.bytes || 4ull > cb.bytes - countOffset)
+                    return;
+                // Run prepareDraw first so any heap rollover / flushAndWait completes before transitioning indirect buffers.
+                if (!prepareDraw(true))
                     return;
                 transitionBufferRead(ab, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 transitionBufferRead(cb, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                if (!prepareDraw(true))
-                    return;
+                flushBarriers();
                 m_cmd->ExecuteIndirect(m_indirectSig.Get(), maxDraws, ab.ownedResource.Get(), argOffset, cb.ownedResource.Get(),
                                        countOffset);
                 ++g_stats.draws;
@@ -1826,12 +1833,44 @@ namespace rhi
             {
                 if (!m_computePipeline || !m_computePipeline->pso || !groupX || !groupY || !groupZ || !m_recording)
                     return;
+                for (uint32_t i = 0; i < kStorageSlots; ++i)
+                {
+                    DxBuffer *ro = m_computeRoBufs[i].buf;
+                    if (!ro || !ro->ownedResource)
+                        continue;
+                    for (uint32_t j = 0; j < kStorageSlots; ++j)
+                        if (m_computeRwBufs[j].buf == ro)
+                        {
+                            std::fprintf(stderr, "[rhi] d3d12 dispatch: same buffer bound to SRV and UAV ('%s')\n",
+                                         ro->desc().name ? ro->desc().name : "?");
+                            return;
+                        }
+                }
                 if (m_inPass)
                     endPassInternal();
 
+                // Resolve shader-visible heap tables before transitioning buffers so any flushAndWait() cannot desync m_submitSerial.
+                if (!m_computeSamplerGpu.ptr || m_computeSamplerGen != m_samplerGen)
+                {
+                    Table st;
+                    const SIZE_T defPtr = static_cast<DxSampler *>(m_defaultSampler.get())->handle.ptr;
+                    const SIZE_T linPtr = static_cast<DxSampler *>(m_linearSampler.get())->handle.ptr;
+                    for (uint32_t i = 0; i < kTextureSlots; ++i)
+                        st.h[i] = (i == 1u) ? linPtr : defPtr;
+                    m_computeSamplerGpu = samplerTable(st);
+                    m_computeSamplerGen = m_samplerGen;
+                }
+
+                D3D12_CPU_DESCRIPTOR_HANDLE cpuBase{};
+                D3D12_GPU_DESCRIPTOR_HANDLE gpuBase{};
+                allocFrameViews(kStorageSlots * 4u, cpuBase, gpuBase);
+
+                auto roTexReadable = [](const DxTexture *t) {
+                    return t && t->samples == 1u && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
+                };
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
-                    if (DxTexture *t = m_computeRoTex[i].tex; t && t->samples == 1u)
+                    if (DxTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
                     {
                         const uint32_t mip = m_computeRoTex[i].mip;
                         if (mip == ~0u)
@@ -1849,20 +1888,6 @@ namespace rhi
                 }
                 flushBarriers();
 
-                if (!m_computeSamplerGpu.ptr || m_computeSamplerGen != m_samplerGen)
-                {
-                    Table st;
-                    const SIZE_T defPtr = static_cast<DxSampler *>(m_defaultSampler.get())->handle.ptr;
-                    const SIZE_T linPtr = static_cast<DxSampler *>(m_linearSampler.get())->handle.ptr;
-                    for (uint32_t i = 0; i < kTextureSlots; ++i)
-                        st.h[i] = (i == 1u) ? linPtr : defPtr;
-                    m_computeSamplerGpu = samplerTable(st);
-                    m_computeSamplerGen = m_samplerGen;
-                }
-
-                D3D12_CPU_DESCRIPTOR_HANDLE cpuBase{};
-                D3D12_GPU_DESCRIPTOR_HANDLE gpuBase{};
-                allocFrameViews(kStorageSlots * 4u, cpuBase, gpuBase);
                 ID3D12Device *device = m_core->device.Get();
                 auto slotCpu = [&](UINT idx) -> D3D12_CPU_DESCRIPTOR_HANDLE {
                     return {cpuBase.ptr + SIZE_T(idx) * m_viewIncrement};
@@ -1870,7 +1895,7 @@ namespace rhi
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
                     D3D12_CPU_DESCRIPTOR_HANDLE roTexSrc = m_nullSrv;
-                    if (DxTexture *t = m_computeRoTex[i].tex; t && t->samples == 1u)
+                    if (DxTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
                     {
                         const uint32_t mip = m_computeRoTex[i].mip;
                         if (mip == ~0u && t->srv.ptr)
@@ -2013,11 +2038,18 @@ namespace rhi
                     return;
                 if (m_offscreen)
                 {
-                    if (m_inPass && m_passColor == m_offscreenBack.get())
-                        endPassInternal();
+                    endPassInternal();
+                    const uint32_t prevW = m_width, prevH = m_height;
                     m_width = width;
                     m_height = height;
-                    makeOffscreenBack();
+                    std::unique_ptr<DxTexture> oldBack = std::move(m_offscreenBack);
+                    if (!makeOffscreenBack())
+                    {
+                        m_width = prevW;
+                        m_height = prevH;
+                        m_offscreenBack = std::move(oldBack);
+                        std::fprintf(stderr, "[rhi] D3D12 offscreen resize %ux%u failed\n", width, height);
+                    }
                     return;
                 }
                 // the work so far runs to the end, the buffers are made again, recording goes on
@@ -2465,44 +2497,20 @@ namespace rhi
                     std::memset(s.data + n, 0, bytes - n);
                     initCmd()->CopyBufferRegion(b.ownedResource.Get(), 0, s.buffer, s.offset, bytes);
 
-                    ID3D12Device *device = m_core->device.Get();
-                    const uint32_t elemStride = b.desc().elementStride;
                     b.srv = m_core->srvs.alloc();
-                    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-                    sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    if (elemStride > 0u)
+                    if (!writeBufferStorageView(b.srv, b, true, 0, bytes))
                     {
-                        sv.Format = DXGI_FORMAT_UNKNOWN;
-                        sv.Buffer.NumElements = static_cast<UINT>(std::max<UINT64>(1u, bytes / elemStride));
-                        sv.Buffer.StructureByteStride = elemStride;
+                        b.freeRange();
+                        return false;
                     }
-                    else
-                    {
-                        sv.Format = DXGI_FORMAT_R32_TYPELESS;
-                        sv.Buffer.NumElements = static_cast<UINT>(bytes / 4u);
-                        sv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    }
-                    device->CreateShaderResourceView(b.ownedResource.Get(), &sv, b.srv);
-
                     if (isStorage)
                     {
                         b.uav = m_core->srvs.alloc();
-                        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-                        uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                        if (elemStride > 0u)
+                        if (!writeBufferStorageView(b.uav, b, false, 0, bytes))
                         {
-                            uv.Format = DXGI_FORMAT_UNKNOWN;
-                            uv.Buffer.NumElements = static_cast<UINT>(std::max<UINT64>(1u, bytes / elemStride));
-                            uv.Buffer.StructureByteStride = elemStride;
+                            b.freeRange();
+                            return false;
                         }
-                        else
-                        {
-                            uv.Format = DXGI_FORMAT_R32_TYPELESS;
-                            uv.Buffer.NumElements = static_cast<UINT>(bytes / 4u);
-                            uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-                        }
-                        device->CreateUnorderedAccessView(b.ownedResource.Get(), nullptr, &uv, b.uav);
                     }
                     return true;
                 }
@@ -2852,13 +2860,13 @@ namespace rhi
 
             void transitionSubresource(DxTexture &t, uint32_t mip, D3D12_RESOURCE_STATES to)
             {
+                if (mip >= t.mips)
+                    return;
                 if (t.mips <= 1u)
                 {
                     transition(t, to);
                     return;
                 }
-                if (mip >= t.mips)
-                    return;
                 if (t.subState.empty())
                     t.subState.assign(t.mips, t.state);
                 if (t.subState[mip] != to)
@@ -2985,15 +2993,21 @@ namespace rhi
                 return b.sliceVa;
             }
 
-            void allocFrameViews(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpuOut, D3D12_GPU_DESCRIPTOR_HANDLE &gpuOut)
+            void ensureFrameViewHeadroom(UINT needed)
             {
                 FrameSlot &f = frame();
-                if (f.viewsUsed + count > kViewsPerFrame)
-                {
-                    flushAndWait();
-                    f.viewsUsed = 0;
-                    f.tables.clear();
-                }
+                if (f.viewsUsed + needed <= kViewsPerFrame)
+                    return;
+                flushBarriers();
+                flushAndWait();
+                f.viewsUsed = 0;
+                f.tables.clear();
+            }
+
+            void allocFrameViews(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE &cpuOut, D3D12_GPU_DESCRIPTOR_HANDLE &gpuOut)
+            {
+                ensureFrameViewHeadroom(count);
+                FrameSlot &f = frame();
                 const UINT at = m_core->frame * kViewsPerFrame + f.viewsUsed;
                 f.viewsUsed += count;
                 cpuOut.ptr = m_views->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(at) * m_viewIncrement;
@@ -3001,13 +3015,60 @@ namespace rhi
                 ++g_stats.tables;
             }
 
+            bool writeBufferStorageView(D3D12_CPU_DESCRIPTOR_HANDLE dst, const DxBuffer &b, bool readOnly, uint64_t offset, uint64_t len)
+            {
+                ID3D12Device *device = m_core->device.Get();
+                const uint32_t elemStride = b.desc().elementStride;
+                const uint64_t alignReq = elemStride > 0u ? uint64_t(elemStride) : uint64_t(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+                const uint64_t step = elemStride > 0u ? uint64_t(elemStride) : 4ull;
+                const uint64_t num64 = len / step;
+                if ((offset % alignReq) != 0 || num64 == 0 || num64 > UINT32_MAX)
+                {
+                    std::fprintf(stderr,
+                                 "[rhi] d3d12 storage %s view rejected (buf='%s', offset=%llu, len=%llu, stride=%u)\n",
+                                 readOnly ? "SRV" : "UAV", b.desc().name ? b.desc().name : "",
+                                 static_cast<unsigned long long>(offset), static_cast<unsigned long long>(len), elemStride);
+                    return false;
+                }
+                const UINT64 firstElem = offset / step;
+                const UINT numElems = static_cast<UINT>(num64);
+                if (readOnly)
+                {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+                    sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    sv.Format = elemStride > 0u ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+                    sv.Buffer.FirstElement = firstElem;
+                    sv.Buffer.NumElements = numElems;
+                    if (elemStride > 0u)
+                        sv.Buffer.StructureByteStride = elemStride;
+                    else
+                        sv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    device->CreateShaderResourceView(b.ownedResource.Get(), &sv, dst);
+                }
+                else
+                {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+                    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    uv.Format = elemStride > 0u ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS;
+                    uv.Buffer.FirstElement = firstElem;
+                    uv.Buffer.NumElements = numElems;
+                    if (elemStride > 0u)
+                        uv.Buffer.StructureByteStride = elemStride;
+                    else
+                        uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    device->CreateUnorderedAccessView(b.ownedResource.Get(), nullptr, &uv, dst);
+                }
+                return true;
+            }
+
             void copyBufferStorageDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE dst, DxBuffer *b, bool readOnly, uint64_t offset, uint64_t size)
             {
                 ID3D12Device *device = m_core->device.Get();
+                const D3D12_CPU_DESCRIPTOR_HANDLE nullDesc = readOnly ? m_nullBufferSrv : m_nullBufferUav;
                 if (!b || !b->ownedResource || (readOnly ? !b->srv.ptr : !b->uav.ptr))
                 {
-                    device->CopyDescriptorsSimple(1, dst, readOnly ? m_nullBufferSrv : m_nullBufferUav,
-                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    device->CopyDescriptorsSimple(1, dst, nullDesc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     return;
                 }
                 if (offset == 0 && (size == 0 || size >= b->desc().size))
@@ -3017,78 +3078,13 @@ namespace rhi
                 }
                 if (offset >= b->bytes)
                 {
-                    device->CopyDescriptorsSimple(1, dst, readOnly ? m_nullBufferSrv : m_nullBufferUav,
-                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    device->CopyDescriptorsSimple(1, dst, nullDesc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     return;
                 }
                 const uint64_t avail = b->bytes - offset;
                 const uint64_t len = (size > 0 && size < avail) ? size : avail;
-                const uint32_t elemStride = b->desc().elementStride;
-                if (readOnly)
-                {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-                    sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    if (elemStride > 0u)
-                    {
-                        const UINT num = static_cast<UINT>(len / elemStride);
-                        if (num == 0)
-                        {
-                            device->CopyDescriptorsSimple(1, dst, m_nullBufferSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                            return;
-                        }
-                        sv.Format = DXGI_FORMAT_UNKNOWN;
-                        sv.Buffer.FirstElement = static_cast<UINT64>(offset / elemStride);
-                        sv.Buffer.NumElements = num;
-                        sv.Buffer.StructureByteStride = elemStride;
-                    }
-                    else
-                    {
-                        const UINT num = static_cast<UINT>(len / 4u);
-                        if (num == 0)
-                        {
-                            device->CopyDescriptorsSimple(1, dst, m_nullBufferSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                            return;
-                        }
-                        sv.Format = DXGI_FORMAT_R32_TYPELESS;
-                        sv.Buffer.FirstElement = static_cast<UINT64>(offset / 4u);
-                        sv.Buffer.NumElements = num;
-                        sv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    }
-                    device->CreateShaderResourceView(b->ownedResource.Get(), &sv, dst);
-                }
-                else
-                {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-                    uv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                    if (elemStride > 0u)
-                    {
-                        const UINT num = static_cast<UINT>(len / elemStride);
-                        if (num == 0)
-                        {
-                            device->CopyDescriptorsSimple(1, dst, m_nullBufferUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                            return;
-                        }
-                        uv.Format = DXGI_FORMAT_UNKNOWN;
-                        uv.Buffer.FirstElement = static_cast<UINT64>(offset / elemStride);
-                        uv.Buffer.NumElements = num;
-                        uv.Buffer.StructureByteStride = elemStride;
-                    }
-                    else
-                    {
-                        const UINT num = static_cast<UINT>(len / 4u);
-                        if (num == 0)
-                        {
-                            device->CopyDescriptorsSimple(1, dst, m_nullBufferUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                            return;
-                        }
-                        uv.Format = DXGI_FORMAT_R32_TYPELESS;
-                        uv.Buffer.FirstElement = static_cast<UINT64>(offset / 4u);
-                        uv.Buffer.NumElements = num;
-                        uv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-                    }
-                    device->CreateUnorderedAccessView(b->ownedResource.Get(), nullptr, &uv, dst);
-                }
+                if (!writeBufferStorageView(dst, *b, readOnly, offset, len))
+                    device->CopyDescriptorsSimple(1, dst, nullDesc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
 
             D3D12_CPU_DESCRIPTOR_HANDLE ensureLevelSrv(DxTexture &t, uint32_t mip)
@@ -3142,13 +3138,8 @@ namespace rhi
                     at = it->second;
                 else
                 {
-                    if (f.viewsUsed + kTextureSlots > kViewsPerFrame)
-                    {
-                        // the frame's part of the heap is full: everything so far finishes, the part is reused
-                        flushAndWait();
-                        f.viewsUsed = 0;
-                        f.tables.clear();
-                    }
+                    // the frame's part of the heap may be full: everything so far finishes, the part is reused
+                    ensureFrameViewHeadroom(kTextureSlots);
                     at = m_core->frame * kViewsPerFrame + f.viewsUsed;
                     f.viewsUsed += kTextureSlots;
                     copyTable(m_views.Get(), at, m_viewIncrement, key, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -3196,35 +3187,30 @@ namespace rhi
                 m_core->device->CopyDescriptors(1, &dst, &count, kTextureSlots, src, ones, type);
             }
 
-            D3D12_GPU_DESCRIPTOR_HANDLE ensureNullViewTable()
+            D3D12_GPU_DESCRIPTOR_HANDLE makeNullPersistTable(D3D12_CPU_DESCRIPTOR_HANDLE nullDesc)
             {
-                if (m_nullViewTableGpu.ptr)
-                    return m_nullViewTableGpu;
                 const INT slot = m_core->allocPersistTable();
                 if (slot < 0)
                     return {};
                 const UINT at = kFrames * kViewsPerFrame + static_cast<UINT>(slot) * kTextureSlots;
                 Table views;
                 for (auto &h : views.h)
-                    h = m_nullSrv.ptr;
+                    h = nullDesc.ptr;
                 copyTable(m_views.Get(), at, m_viewIncrement, views, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                m_nullViewTableGpu.ptr = m_views->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(at) * m_viewIncrement;
+                return {m_views->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(at) * m_viewIncrement};
+            }
+
+            D3D12_GPU_DESCRIPTOR_HANDLE ensureNullViewTable()
+            {
+                if (!m_nullViewTableGpu.ptr)
+                    m_nullViewTableGpu = makeNullPersistTable(m_nullSrv);
                 return m_nullViewTableGpu;
             }
 
             D3D12_GPU_DESCRIPTOR_HANDLE ensureNullGfxStorageTable()
             {
-                if (m_nullGfxStorageGpu.ptr)
-                    return m_nullGfxStorageGpu;
-                const INT slot = m_core->allocPersistTable();
-                if (slot < 0)
-                    return {};
-                const UINT at = kFrames * kViewsPerFrame + static_cast<UINT>(slot) * kTextureSlots;
-                Table views;
-                for (auto &h : views.h)
-                    h = m_nullBufferSrv.ptr;
-                copyTable(m_views.Get(), at, m_viewIncrement, views, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                m_nullGfxStorageGpu.ptr = m_views->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(at) * m_viewIncrement;
+                if (!m_nullGfxStorageGpu.ptr)
+                    m_nullGfxStorageGpu = makeNullPersistTable(m_nullBufferSrv);
                 return m_nullGfxStorageGpu;
             }
 
@@ -3272,13 +3258,7 @@ namespace rhi
             {
                 if (!m_pipeline || !m_inPass || (indexed && !m_indexBuffer))
                     return false;
-                if (frame().viewsUsed + 32u > kViewsPerFrame)
-                {
-                    flushBarriers();
-                    flushAndWait();
-                    frame().viewsUsed = 0;
-                    frame().tables.clear();
-                }
+                ensureFrameViewHeadroom(32u);
                 if (m_texturesDirty)
                 {
                     // [gta-recomp] Fast single-texture path: each DxTexture/DxSampler owns a persistent 8-descriptor table,
@@ -3373,7 +3353,7 @@ namespace rhi
                     D3D12_GPU_DESCRIPTOR_HANDLE gt{};
                     if (!hasGfxStorage)
                         gt = ensureNullGfxStorageTable();
-                    else
+                    if (!gt.ptr)
                     {
                         D3D12_CPU_DESCRIPTOR_HANDLE cpuBase{};
                         allocFrameViews(kStorageSlots, cpuBase, gt);
@@ -3381,12 +3361,15 @@ namespace rhi
                             copyBufferStorageDescriptor({cpuBase.ptr + SIZE_T(i) * m_viewIncrement}, m_gfxStorage[i].buf, true,
                                                         m_gfxStorage[i].offset, m_gfxStorage[i].size);
                     }
-                    if (gt.ptr && gt.ptr != m_emittedGfxStorage.ptr)
+                    if (gt.ptr)
                     {
-                        m_cmd->SetGraphicsRootDescriptorTable(kRootGfxStorage, gt);
-                        m_emittedGfxStorage = gt;
+                        if (gt.ptr != m_emittedGfxStorage.ptr)
+                        {
+                            m_cmd->SetGraphicsRootDescriptorTable(kRootGfxStorage, gt);
+                            m_emittedGfxStorage = gt;
+                        }
+                        m_gfxStorageDirty = false;
                     }
-                    m_gfxStorageDirty = false;
                 }
                 // the pipeline for the pass's targets
                 const DXGI_FORMAT color = m_passToBack ? kBackbufferFormat : m_passColor ? m_passColor->format : DXGI_FORMAT_UNKNOWN;
