@@ -429,7 +429,8 @@ namespace rhi
         // the vertices `instanceCount` times; the vertex shader tells them apart by SV_InstanceID (0..instanceCount-1)
         virtual void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex = 0) = 0;
         virtual void drawIndexed(uint32_t indexCount, uint32_t firstIndex = 0, int32_t baseVertex = 0) = 0;
-        // Draws `instanceCount` indexed instances starting at `firstInstance` (SV_InstanceID / instance-rate stream 1).
+        // Draws `instanceCount` indexed instances starting at `firstInstance` (offsetting instance-rate stream 1, e.g.
+        // `CHUNK_ID`, uniformly across D3D12/Vulkan; note `SV_InstanceID` still starts at 0 in D3D).
         virtual void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex,
                                           uint32_t firstInstance) = 0;
         // Executes indirect indexed draws with GPU-supplied count inside an active `beginPass`/`endPass` with bound
@@ -511,7 +512,9 @@ namespace rhi
         // Unregisters a bindless slot previously returned by `registerBindlessTexture` (0u is ignored).
         virtual void unregisterBindlessTexture(uint32_t slot) { (void)slot; }
         // Updates Set 1 `gBindlessSamplers[slot]` (`slot < 16`) on bindless-capable devices. `nullptr` resets slot 1 to
-        // default linear and all other slots (including 0) to default point. Call outside active GPU use of `slot`.
+        // default linear and all other slots (including 0) to default point. `sampler` must remain valid while bound to
+        // `slot` until replaced by another sampler, `nullptr`, or device destruction, and calls must occur outside
+        // active GPU consumption of `slot`.
         virtual void setBindlessSampler(uint32_t slot, Sampler *sampler)
         {
             (void)slot;

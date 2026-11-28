@@ -1039,7 +1039,10 @@ namespace rhi
                 VkCommandBuffer cmd = initCmd();
                 const size_t copyBytes = data ? std::min<size_t>(desc.size, bi.size) : 0;
                 if (copyBytes > 0)
-                    uploadToBuffer(cmd, *b, 0, data, copyBytes, bi.size);
+                {
+                    if (!uploadToBuffer(cmd, *b, 0, data, copyBytes, bi.size))
+                        return nullptr;
+                }
                 else
                     vkCmdFillBuffer(cmd, b->buffer, 0, VK_WHOLE_SIZE, 0);
                 memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
@@ -1112,12 +1115,11 @@ namespace rhi
                     return;
                 if (m_inPass)
                     endPassInternal();
-                else
-                    outsideRendering();
                 memoryBarrier(m_cmd, kBufferReaders | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                               VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                uploadToBuffer(m_cmd, b, offset, data, size, size);
+                if (!uploadToBuffer(m_cmd, b, offset, data, size, size))
+                    return;
                 memoryBarrier(m_cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
                 markBufferDirty(b);
             }
@@ -1144,8 +1146,6 @@ namespace rhi
                     return;
                 if (m_inPass)
                     endPassInternal();
-                else
-                    outsideRendering();
                 memoryBarrier(m_cmd, kBufferReaders | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
                               VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1842,15 +1842,9 @@ namespace rhi
                                     : (slot == 1u ? m_linearSampler.get() : m_defaultSampler.get());
                 if (!s || !s->sampler)
                     return;
-                VkDescriptorImageInfo ii{s->sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                w.dstSet = m_bindlessSet;
-                w.dstBinding = kSamplerBinding;
-                w.dstArrayElement = slot;
-                w.descriptorCount = 1;
-                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-                w.pImageInfo = &ii;
-                vkUpdateDescriptorSets(m_core->device, 1, &w, 0, nullptr);
+                ++m_bindlessSamplerGen[slot];
+                m_bindlessSamplerSlots[slot] = sampler ? s : nullptr;
+                writeBindlessSampler(m_core->device, slot, s->sampler);
             }
 
             void pushMarker(const char *name) override
@@ -2487,7 +2481,7 @@ namespace rhi
                         {kTextureBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindless,
                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                         {kSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, kBindlessSamplers,
-                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                     };
                     const VkDescriptorBindingFlags bFlags[2] = {
                         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
@@ -3023,6 +3017,25 @@ namespace rhi
                 for (size_t s = 1; s < m_bindlessSlots.size(); ++s)
                     if (m_bindlessSlots[s] == object)
                         unregisterBindlessTexture(static_cast<uint32_t>(s));
+                if (m_caps.bindlessTextures && m_bindlessSet)
+                {
+                    for (uint32_t s = 0; s < kBindlessSamplers; ++s)
+                    {
+                        if (m_bindlessSamplerSlots[s] == object)
+                        {
+                            m_bindlessSamplerSlots[s] = nullptr;
+                            const uint64_t gen = ++m_bindlessSamplerGen[s];
+                            Core *c = m_core.get();
+                            c->defer([this, c, s, gen] {
+                                if (!c->alive || m_bindlessSamplerGen[s] != gen)
+                                    return;
+                                VkSamp *def = (s == 1u) ? m_linearSampler.get() : m_defaultSampler.get();
+                                if (def && def->sampler)
+                                    writeBindlessSampler(c->device, s, def->sampler);
+                            });
+                        }
+                    }
+                }
                 if (object == m_pipeline)
                 {
                     m_pipeline = nullptr;
@@ -3859,11 +3872,27 @@ namespace rhi
                     }
             }
 
-            void uploadToBuffer(VkCommandBuffer cmd, VkBuf &b, size_t dstOffset, const void *data, size_t copyBytes,
+            void writeBindlessSampler(VkDevice dev, uint32_t slot, VkSampler samp) const
+            {
+                if (!m_bindlessSet || !samp || slot >= kBindlessSamplers)
+                    return;
+                VkDescriptorImageInfo ii{samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = m_bindlessSet;
+                w.dstBinding = kSamplerBinding;
+                w.dstArrayElement = slot;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                w.pImageInfo = &ii;
+                vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+            }
+
+            bool uploadToBuffer(VkCommandBuffer cmd, VkBuf &b, size_t dstOffset, const void *data, size_t copyBytes,
                                 size_t totalBytes)
             {
                 if (!totalBytes)
-                    return;
+                    return true;
+                copyBytes = std::min(copyBytes, totalBytes);
                 constexpr VkDeviceSize kMaxRingUpload = kRingChunk / 2;
                 if (totalBytes <= kMaxRingUpload)
                 {
@@ -3874,7 +3903,7 @@ namespace rhi
                         std::memset(s.data + copyBytes, 0, totalBytes - copyBytes);
                     const VkBufferCopy copy{s.offset, dstOffset, totalBytes};
                     vkCmdCopyBuffer(cmd, s.buffer, b.buffer, 1, &copy);
-                    return;
+                    return true;
                 }
                 VkBufferCreateInfo sbi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
                 sbi.size = totalBytes;
@@ -3891,7 +3920,7 @@ namespace rhi
                     std::fprintf(stderr, "[rhi] vulkan staging upload (%zu bytes) failed\n", totalBytes);
                     if (staging)
                         vmaDestroyBuffer(m_core->allocator, staging, alloc);
-                    return;
+                    return false;
                 }
                 uint8_t *dstPtr = static_cast<uint8_t *>(info.pMappedData);
                 if (copyBytes)
@@ -3903,11 +3932,12 @@ namespace rhi
                 m_stats.uploaded += totalBytes;
                 Core *c = m_core.get();
                 c->defer([c, staging, alloc] { vmaDestroyBuffer(c->allocator, staging, alloc); });
+                return true;
             }
 
             void copyToBuffer(VkCommandBuffer cmd, VkBuf &b, const void *data, size_t size)
             {
-                uploadToBuffer(cmd, b, 0, data, size, size);
+                (void)uploadToBuffer(cmd, b, 0, data, size, size);
             }
 
             // Levels 1.. from level 0 by linear blits; the image enters and leaves in TRANSFER_DST (every level).
@@ -4348,6 +4378,8 @@ namespace rhi
             std::vector<bool> m_bindlessActive;
             std::vector<VkTexture *> m_bindlessSlots;
             std::vector<VkTexture *> m_bindlessDirtyTextures;
+            std::array<VkSamp *, kBindlessSamplers> m_bindlessSamplerSlots{};
+            std::array<uint64_t, kBindlessSamplers> m_bindlessSamplerGen{};
 
             std::array<FrameSlot, kFrames> m_frames;
             VkFence m_waitFence = VK_NULL_HANDLE;

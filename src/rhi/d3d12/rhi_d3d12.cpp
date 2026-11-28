@@ -1507,8 +1507,7 @@ namespace rhi
                     return;
                 transitionBuffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
                 flushBarriers();
-                stageUploadToBuffer(m_cmd.Get(), dstRes, baseOff + offset, data, size, size);
-                markBufferDirty(b);
+                (void)stageUploadToBuffer(m_cmd.Get(), dstRes, baseOff + offset, data, size, size);
             }
 
             void copyBuffer(Buffer &dst, size_t dstOffset, Buffer &src, size_t srcOffset, size_t size) override
@@ -1566,7 +1565,6 @@ namespace rhi
                     flushBarriers();
                     m_cmd->CopyBufferRegion(dstRes, dstBase + dstOffset, srcRes, srcBase + srcOffset, size);
                 }
-                markBufferDirty(d);
             }
 
             std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) override
@@ -3096,6 +3094,7 @@ namespace rhi
             {
                 if (!fillBytes)
                     return true;
+                copyBytes = std::min(copyBytes, fillBytes);
                 constexpr UINT64 kMaxRingUpload = kRingChunk / 2;
                 if (copyBytes == 0 && fillBytes > kMaxRingUpload && m_zeroBuffer)
                 {

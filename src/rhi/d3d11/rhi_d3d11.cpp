@@ -643,7 +643,12 @@ namespace rhi
                 auto &b = static_cast<D3DBuffer &>(buffer);
                 if (!b.desc().dynamic)
                 {
-                    m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
+                    if (!data || !size)
+                        return;
+                    if (hasUsage(b.desc().usage, BufferUsage::Constant))
+                        updateStaticConstantBuffer(b, data, size);
+                    else
+                        m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
                     return;
                 }
                 D3D11_MAPPED_SUBRESOURCE m{};
@@ -662,13 +667,19 @@ namespace rhi
                                  b.desc().name ? b.desc().name : "?");
                     return;
                 }
-                if (!data || !size || offset > b.desc().size || size > b.desc().size - offset)
+                if (!data || !size)
                     return;
+                if (offset > b.desc().size || size > b.desc().size - offset)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion out of range '%s' (off=%zu size=%zu cap=%zu)\n",
+                                 b.desc().name ? b.desc().name : "?", offset, size, b.desc().size);
+                    return;
+                }
                 endPass();
                 if (hasUsage(b.desc().usage, BufferUsage::Constant))
                 {
                     if (offset == 0 && size == b.desc().size)
-                        m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
+                        updateStaticConstantBuffer(b, data, size);
                     else
                         std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion does not support partial Constant update '%s'\n",
                                      b.desc().name ? b.desc().name : "?");
@@ -687,10 +698,31 @@ namespace rhi
                     std::fprintf(stderr, "[rhi] d3d11 copyBuffer requires non-dynamic buffers\n");
                     return;
                 }
-                if (!size || dstOffset > d.desc().size || size > d.desc().size - dstOffset ||
-                    srcOffset > s.desc().size || size > s.desc().size - srcOffset)
+                if (!size)
                     return;
+                if (dstOffset > d.desc().size || size > d.desc().size - dstOffset ||
+                    srcOffset > s.desc().size || size > s.desc().size - srcOffset)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 copyBuffer out of range (dst=%zu+%zu/%zu src=%zu+%zu/%zu)\n",
+                                 dstOffset, size, d.desc().size, srcOffset, size, s.desc().size);
+                    return;
+                }
                 endPass();
+                if (&d == &s && dstOffset == srcOffset)
+                    return;
+                const bool dstConst = hasUsage(d.desc().usage, BufferUsage::Constant);
+                const bool srcConst = hasUsage(s.desc().usage, BufferUsage::Constant);
+                if (dstConst || srcConst)
+                {
+                    if (dstConst != srcConst || dstOffset != 0 || srcOffset != 0 ||
+                        size != d.desc().size || size != s.desc().size)
+                    {
+                        std::fprintf(stderr, "[rhi] d3d11 copyBuffer requires full matching Constant buffers\n");
+                        return;
+                    }
+                    m_context->CopyResource(d.buffer.Get(), s.buffer.Get());
+                    return;
+                }
                 const D3D11_BOX box{static_cast<UINT>(srcOffset), 0, 0, static_cast<UINT>(srcOffset + size), 1, 1};
                 if (&d == &s && !(srcOffset + size <= dstOffset || dstOffset + size <= srcOffset))
                 {
@@ -1219,6 +1251,21 @@ namespace rhi
                     return false;
                 }
                 return true;
+            }
+
+            void updateStaticConstantBuffer(D3DBuffer &b, const void *data, size_t copyBytes)
+            {
+                const size_t alignedSize = (b.desc().size + 15u) & ~size_t(15);
+                const size_t n = std::min(copyBytes, b.desc().size);
+                if ((b.desc().size & 15u) != 0u || n < alignedSize)
+                {
+                    std::vector<uint8_t> scratch(alignedSize, 0u);
+                    if (n)
+                        std::memcpy(scratch.data(), data, n);
+                    m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, scratch.data(), 0, 0);
+                    return;
+                }
+                m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
             }
 
             HWND m_hwnd = nullptr;

@@ -490,12 +490,22 @@ namespace vcs
             dev.copyBuffer(*plainVb2, 0u, *plainVb2, 128u, sizeof(quad));
             dev.copyBuffer(*plainVb2, 32u, *plainVb2, 0u, sizeof(quad)); // overlaps [0..64) -> [32..96)
 
-            // Large (> 4 MiB) upload + GPU copy check
+            // Large (> 4 MiB) initial createBuffer + updateBufferRegion + GPU copy check
+            std::unique_ptr<rhi::Buffer> bigInit;
             {
                 std::vector<uint8_t> bigPayload(kBigChunkBytes, 0u);
                 std::memcpy(bigPayload.data() + kBigChunkBytes - sizeof(quad), quad, sizeof(quad));
+                bigInit = dev.createBuffer({kBigChunkBytes, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "m2 bigInit"},
+                                           bigPayload.data());
                 dev.updateBufferRegion(*bigSrc, 1ull << 20, bigPayload.data(), bigPayload.size());
                 dev.copyBuffer(*bigDst, 3ull << 20, *bigSrc, 1ull << 20, kBigChunkBytes);
+            }
+            if (!bigInit)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu m2 rhi (%s) stage=bigInit\n", rhi::backendName(bk));
+                dev.unregisterBindlessTexture(whiteSlot);
+                dev.unregisterBindlessTexture(splitSlot);
+                return 1;
             }
 
             std::vector<uint8_t> px(64u * 64u * 4u, 0);
@@ -535,15 +545,34 @@ namespace vcs
             ok = renderAndExpect("firstInstance-1", *megaVb2, 256u, *meta, 1u, 255u, 64u, 128u) && ok;
             ok = renderAndExpect("preserve-after", *megaVb2, 256u, *meta, 2u, 128u, 191u, 64u) && ok;
             ok = renderAndExpect("overlap-page-copy", *plainVb2, 32u, *metaCopy, 2u, 255u, 64u, 128u) && ok;
+            ok = renderAndExpect("big-init-upload", *bigInit, static_cast<uint32_t>(kBigChunkBytes - sizeof(quad)), *metaCopy,
+                                 1u, 64u, 128u, 191u) &&
+                 ok;
             ok = renderAndExpect("big-staging-copy", *bigDst, static_cast<uint32_t>((8ull << 20) - sizeof(quad)), *metaCopy, 1u,
                                  64u, 128u, 191u) &&
                  ok;
+
+            // Mid-pass updateBufferRegion must end the active pass cleanly and make updated bytes visible to the next pass.
+            {
+                rhi::PassDesc midPass{};
+                midPass.color = rt.get();
+                midPass.clearColor = true;
+                midPass.name = "mid-pass-update";
+                dev.beginPass(midPass);
+                const Meta m0Updated{0.25f, 0.75f, 0.25f, 1.0f, whiteSlot, 0u, 0u, 0u}; // ~(64, 191, 64, 255)
+                dev.updateBufferRegion(*meta, 0u, &m0Updated, sizeof(m0Updated));
+                dev.endPass();
+                ok = renderAndExpect("mid-pass-region", *megaVb2, 256u, *meta, 0u, 64u, 191u, 64u) && ok;
+            }
 
             // Default sampler slot 0 is Point+Clamp -> u in [1.125, 1.375] clamps to right column (green).
             ok = renderAndExpect("sampler-default-clamp", *uvVb, 0u, *meta, 3u, 0u, 255u, 0u) && ok;
             // After readTexture() GPU idle, configure repeat sampler on slots 0 and 2 -> wraps to left column (red).
             dev.setBindlessSampler(0u, repeatSamp.get());
-            dev.setBindlessSampler(2u, repeatSamp.get());
+            {
+                auto tempSamp = dev.createSampler({rhi::Filter::Nearest, rhi::Wrap::Repeat, rhi::Wrap::Repeat, 0u});
+                dev.setBindlessSampler(2u, tempSamp.get());
+            } // destroying tempSamp while bound on slot 2 exercises Vulkan unbind() deferred reset
             dev.setBindlessSampler(16u, repeatSamp.get()); // out-of-bounds ignored safely
             ok = renderAndExpect("sampler-repeat", *uvVb, 0u, *meta, 3u, 255u, 0u, 0u) && ok;
             // Reset slots 0, 1, 2 cleanly back to defaults after readTexture() GPU idle -> clamps to green again.
