@@ -585,11 +585,13 @@ namespace rhi
                     error = "no Vulkan loader (libvulkan.so.1 / vulkan-1.dll): install the GPU's Vulkan driver";
                     return false;
                 }
-                if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
+                const uint32_t instVer = volkGetInstanceVersion();
+                if (instVer < VK_API_VERSION_1_3)
                 {
                     error = "the Vulkan loader is older than 1.3";
                     return false;
                 }
+                m_instanceVersion = (instVer >= VK_API_VERSION_1_4) ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3;
                 m_offscreen = desc.offscreen || !desc.vulkan.createSurface;
                 m_core->owner.store(std::this_thread::get_id(), std::memory_order_relaxed); // beginFrame keeps it current
                 if (!createInstance(desc, error) || !pickDevice(desc, error) || !createDevice(error))
@@ -1927,7 +1929,7 @@ namespace rhi
                 VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
                 app.pApplicationName = "Vice City Stories";
                 app.pEngineName = "vcs-recomp";
-                app.apiVersion = VK_API_VERSION_1_3;
+                app.apiVersion = m_instanceVersion;
                 VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
                 ci.pApplicationInfo = &app;
                 ci.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -2043,6 +2045,8 @@ namespace rhi
                 m_core->physical = devices[best];
                 VkPhysicalDeviceProperties props{};
                 vkGetPhysicalDeviceProperties(m_core->physical, &props);
+                m_apiVersion =
+                    (m_instanceVersion >= VK_API_VERSION_1_4 && props.apiVersion >= VK_API_VERSION_1_4) ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3;
                 // Mesa's llvmpipe / lavapipe: what is left when no card's Vulkan driver can be used (not installed, or
                 // the card's device not open to this user) - the game then draws on the processor, a few frames a second.
                 // (Score 100: asked for by VCS_VK_DEVICE.)
@@ -2084,7 +2088,9 @@ namespace rhi
                 auto has = [&](const char *name) {
                     return std::any_of(exts.begin(), exts.end(), [&](const VkExtensionProperties &e) { return std::strcmp(e.extensionName, name) == 0; });
                 };
-                if (!has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
+                const bool devSupports14 = (m_instanceVersion >= VK_API_VERSION_1_4 && props.apiVersion >= VK_API_VERSION_1_4);
+                const bool hasPushExt = has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+                if (!hasPushExt && !devSupports14)
                 {
                     missing = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
                     return false;
@@ -2096,18 +2102,28 @@ namespace rhi
                 }
                 VkPhysicalDevicePushDescriptorPropertiesKHR pushProps{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+                VkPhysicalDeviceVulkan14Properties props14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES};
                 VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-                p2.pNext = &pushProps;
+                p2.pNext = devSupports14 ? static_cast<void *>(&props14) : static_cast<void *>(&pushProps);
                 vkGetPhysicalDeviceProperties2(device, &p2);
-                if (pushProps.maxPushDescriptors < 24u)
+                const uint32_t maxPushDesc = devSupports14 ? props14.maxPushDescriptors : pushProps.maxPushDescriptors;
+                if (maxPushDesc < 24u)
                 {
                     missing = "maxPushDescriptors >= 24";
                     return false;
                 }
                 VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+                VkPhysicalDeviceVulkan14Features f14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+                if (devSupports14)
+                    f13.pNext = &f14;
                 VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                 f2.pNext = &f13;
                 vkGetPhysicalDeviceFeatures2(device, &f2);
+                if (!hasPushExt && !f14.pushDescriptor)
+                {
+                    missing = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+                    return false;
+                }
                 if (!f13.dynamicRendering || !f13.synchronization2 || !f13.shaderDemoteToHelperInvocation || !f2.features.dualSrcBlend ||
                     !f2.features.depthClamp || !f2.features.shaderClipDistance)
                 {
@@ -2147,12 +2163,19 @@ namespace rhi
                 qi.queueCount = 1;
                 qi.pQueuePriorities = &priority;
                 VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+                VkPhysicalDeviceVulkan14Features have14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
                 VkPhysicalDeviceExtendedDynamicStateFeaturesEXT haveDynamic{
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+                void **haveTail = &have12.pNext;
+                if (m_apiVersion >= VK_API_VERSION_1_4)
+                {
+                    *haveTail = &have14;
+                    haveTail = &have14.pNext;
+                }
                 const bool radvDynamicState = m_isRadv && dynamicDepth() && radvEpilogWorkaround() &&
                                               deviceHas(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
                 if (radvDynamicState)
-                    have12.pNext = &haveDynamic;
+                    *haveTail = &haveDynamic;
                 VkPhysicalDeviceFeatures2 have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
                 have.pNext = &have12;
                 vkGetPhysicalDeviceFeatures2(m_core->physical, &have);
@@ -2166,16 +2189,18 @@ namespace rhi
                 const bool bindlessFeats = have12.descriptorIndexing && have12.shaderSampledImageArrayNonUniformIndexing &&
                                            have12.descriptorBindingPartiallyBound &&
                                            have12.descriptorBindingSampledImageUpdateAfterBind && have12.runtimeDescriptorArray;
-                const bool bindlessLimits = props12.maxPerStageDescriptorUpdateAfterBindSampledImages >= kMaxBindless &&
-                                            props12.maxDescriptorSetUpdateAfterBindSampledImages >= kMaxBindless &&
-                                            props12.maxPerStageDescriptorUpdateAfterBindSamplers >= kBindlessSamplers &&
-                                            props12.maxDescriptorSetUpdateAfterBindSamplers >= kBindlessSamplers;
+                const bool bindlessLimits =
+                    props12.maxPerStageDescriptorUpdateAfterBindSampledImages >= kMaxBindless + kTextureSlots &&
+                    props12.maxDescriptorSetUpdateAfterBindSampledImages >= kMaxBindless + kTextureSlots &&
+                    props12.maxPerStageDescriptorUpdateAfterBindSamplers >= kBindlessSamplers + kTextureSlots &&
+                    props12.maxDescriptorSetUpdateAfterBindSamplers >= kBindlessSamplers + kTextureSlots;
                 m_caps.bindlessTextures = bindlessFeats && bindlessLimits;
                 m_caps.maxBindlessTextures = m_caps.bindlessTextures ? kMaxBindless : 0u;
 
                 VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
                 f12.hostQueryReset = have12.hostQueryReset; // GPU timing (PS2X_GPU_TIMING)
                 f12.drawIndirectCount = have12.drawIndirectCount;
+                f12.scalarBlockLayout = have12.scalarBlockLayout;
                 if (m_caps.bindlessTextures)
                 {
                     f12.descriptorIndexing = VK_TRUE;
@@ -2197,7 +2222,22 @@ namespace rhi
                 f2.features.shaderClipDistance = VK_TRUE;
                 f2.features.samplerAnisotropy = supported.samplerAnisotropy;
                 f2.features.textureCompressionBC = supported.textureCompressionBC;
-                std::vector<const char *> extensions{VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+                std::vector<const char *> extensions;
+                if (deviceHas(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
+                    extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+                void **enableTail = &f12.pNext;
+                VkPhysicalDeviceVulkan14Features f14{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
+                if (m_apiVersion >= VK_API_VERSION_1_4)
+                {
+                    f14.pushDescriptor = have14.pushDescriptor;
+                    f14.maintenance5 = have14.maintenance5;
+                    f14.maintenance6 = have14.maintenance6;
+                    f14.dynamicRenderingLocalRead = have14.dynamicRenderingLocalRead;
+                    f14.indexTypeUint8 = have14.indexTypeUint8;
+                    f14.shaderFloatControls2 = have14.shaderFloatControls2;
+                    *enableTail = &f14;
+                    enableTail = &f14.pNext;
+                }
                 // RADV 26.3.1 can select a fragment epilog for FragDepth with core 1.3 dynamic
                 // depth testing, but gates creation of the epilog cache on extension feature bits.
                 // Explicitly enable the supported extension feature so that cache is initialized.
@@ -2206,7 +2246,7 @@ namespace rhi
                 if (radvDynamicState && haveDynamic.extendedDynamicState)
                 {
                     enableDynamic.extendedDynamicState = VK_TRUE;
-                    f12.pNext = &enableDynamic;
+                    *enableTail = &enableDynamic;
                     extensions.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
                     std::fprintf(stderr, "[rhi] Vulkan: enabling RADV fragment epilog cache workaround\n");
                 }
@@ -2240,6 +2280,8 @@ namespace rhi
                     return false;
                 }
                 volkLoadDevice(m_core->device);
+                if (!vkCmdPushDescriptorSetKHR && vkCmdPushDescriptorSet)
+                    vkCmdPushDescriptorSetKHR = vkCmdPushDescriptorSet;
                 vkGetDeviceQueue(m_core->device, m_queueFamily, 0, &m_queue);
                 timerInit(f12.hostQueryReset == VK_TRUE);
 
@@ -2254,7 +2296,7 @@ namespace rhi
                     fns.vkFreeMemory = loggedFreeMemory;
                 }
                 VmaAllocatorCreateInfo ai{};
-                ai.vulkanApiVersion = VK_API_VERSION_1_3;
+                ai.vulkanApiVersion = m_apiVersion;
                 ai.physicalDevice = m_core->physical;
                 ai.device = m_core->device;
                 ai.instance = m_core->instance;
@@ -2267,6 +2309,8 @@ namespace rhi
                 }
                 VkPipelineCacheCreateInfo pc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
                 vkCreatePipelineCache(m_core->device, &pc, nullptr, &m_pipelineCache);
+                std::fprintf(stderr, "[rhi] Vulkan %u.%u on %s\n", VK_VERSION_MAJOR(m_apiVersion),
+                             VK_VERSION_MINOR(m_apiVersion), m_adapterName.c_str());
                 return true;
             }
 
@@ -3175,7 +3219,8 @@ namespace rhi
                         if (m_vbSlots[s].buffer->desc().dynamic && m_vbSlots[s].buffer->sliceFrame != m_frameSerial)
                             m_buffersDirty = true;
                     }
-                    else if (m_pipeline->slotUsed[s] && m_emitted.vertexBuffer[s] == VK_NULL_HANDLE)
+                    else if (m_pipeline->slotUsed[s] &&
+                             (m_emitted.vertexBuffer[s] != m_zeroStorageBuffer->buffer || m_emitted.vertexOffset[s] != 0))
                     {
                         m_buffersDirty = true;
                     }
@@ -4088,6 +4133,8 @@ namespace rhi
                 vkEnumerateDeviceExtensionProperties(m_core->physical, nullptr, &count, exts.data());
                 return std::any_of(exts.begin(), exts.end(), [&](const VkExtensionProperties &e) { return std::strcmp(e.extensionName, name) == 0; });
             }
+            uint32_t m_instanceVersion = VK_API_VERSION_1_3;
+            uint32_t m_apiVersion = VK_API_VERSION_1_3;
             bool m_debugUtils = false;
             bool m_anisotropy = false;
             bool m_blockCompression = false; // textureCompressionBC
@@ -4243,11 +4290,14 @@ namespace rhi
     std::vector<Gpu> listVulkanGpus()
     {
         // an instance of its own, only to list the cards (before the settings load, so before the device exists)
-        if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3)
+        if (volkInitialize() != VK_SUCCESS)
+            return {};
+        const uint32_t instVer = volkGetInstanceVersion();
+        if (instVer < VK_API_VERSION_1_3)
             return {};
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.pApplicationName = "Vice City Stories";
-        app.apiVersion = VK_API_VERSION_1_3;
+        app.apiVersion = (instVer >= VK_API_VERSION_1_4) ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ci.pApplicationInfo = &app;
         VkInstance instance = VK_NULL_HANDLE;
