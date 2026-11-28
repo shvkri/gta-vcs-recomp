@@ -2270,6 +2270,32 @@ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }
 
+bool GS::hasCachedNative(const GSNativeDraw &draw) const
+{
+    static const bool lazy = [] {
+        const char *e = std::getenv("PS2X_HW_LAZY_MESH");
+        const char *v = std::getenv("VCS_HLE_LAZY_MESH");
+        return !(e && e[0] == '0') && !(v && v[0] == '0');
+    }();
+    if (!lazy || draw.transient || draw.meshKey == 0ull || !draw.vertexCount || !draw.vertexStride)
+        return false;
+    const uint64_t vertexBytes64 = uint64_t(draw.vertexCount) * draw.vertexStride;
+    if (vertexBytes64 > ps2_upload_cache::kMaxCachedBytes)
+        return false;
+    const uint32_t vertexBytes = static_cast<uint32_t>(vertexBytes64);
+    if (ps2_render_worker::gsStage())
+    {
+        if (!m_backend || m_gpuOnly || m_gpu || !ps2_upload_cache::nativeCacheEnabled())
+            return false;
+        if (!m_backend->AcceptsNative(draw))
+            return false;
+        uint32_t slot = 0;
+        return ps2_upload_cache::senderCache().findNative(nativeCacheKey(draw), vertexBytes, slot);
+    }
+    std::lock_guard<ps2x::RecursiveMutex> lock(m_stateMutex);
+    return m_backend && !m_gpuOnly && m_backend->AcceptsNative(draw) && m_backend->HasCachedMesh(draw.meshKey);
+}
+
 bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
 {
     if (ps2_render_worker::gsStage()) // [gta-recomp] PRIM written either way, as below
@@ -2282,7 +2308,8 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
                 writeRegister(GS_REG_PRIM, prim);
             return false;
         }
-        const uint32_t vertexBytes = draw.vertices ? draw.vertexCount * draw.vertexStride : 0u;
+        const uint64_t vertexBytes64 = uint64_t(draw.vertexCount) * draw.vertexStride;
+        const uint32_t vertexBytes = vertexBytes64 <= UINT32_MAX ? static_cast<uint32_t>(vertexBytes64) : 0u;
         const bool canCacheNative = !draw.transient && draw.meshKey != 0ull && vertexBytes > 0u &&
                                     vertexBytes <= ps2_upload_cache::kMaxCachedBytes && !m_gpu &&
                                     ps2_upload_cache::nativeCacheEnabled();
@@ -2309,7 +2336,7 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
                     return true;
                 }
             }
-            else
+            else if (draw.vertices)
             {
                 if (draw.instanceCount && draw.instances)
                 {
@@ -2336,20 +2363,25 @@ bool GS::submitNative(uint64_t prim, const GSNativeDraw &draw)
         }
         else if (vertexBytes > 0u)
             ++ps2_upload_cache::senderCache().statNatSkip;
-        if (draw.instanceCount && draw.instances)
+        const uint32_t copyVertexBytes = draw.vertices ? vertexBytes : 0u;
+        if (!draw.vertices && !draw.transient)
+        {
+            ps2_render_worker::gsDrain();
+        }
+        else if (draw.instanceCount && draw.instances)
         {
             // [gta-recomp] an instanced draw: its instances after its vertices, in one payload
             const uint32_t instanceBytes = draw.instanceCount * GSNativeDraw::kInstanceFloats * 4u;
             static thread_local std::vector<uint8_t> data;
-            data.resize(size_t(vertexBytes) + instanceBytes);
-            if (vertexBytes)
-                std::memcpy(data.data(), draw.vertices, vertexBytes);
-            std::memcpy(data.data() + vertexBytes, draw.instances, instanceBytes);
+            data.resize(size_t(copyVertexBytes) + instanceBytes);
+            if (copyVertexBytes)
+                std::memcpy(data.data(), draw.vertices, copyVertexBytes);
+            std::memcpy(data.data() + copyVertexBytes, draw.instances, instanceBytes);
             if (toGsStage(kGsNative, &draw, sizeof(GSNativeDraw), (draw.vertices ? 1u : 0u) | 2u, prim, data.data(),
-                          vertexBytes + instanceBytes))
+                          copyVertexBytes + instanceBytes))
                 return true;
         }
-        else if (toGsStage(kGsNative, &draw, sizeof(GSNativeDraw), draw.vertices ? 1u : 0u, prim, draw.vertices, vertexBytes))
+        else if (toGsStage(kGsNative, &draw, sizeof(GSNativeDraw), draw.vertices ? 1u : 0u, prim, draw.vertices, copyVertexBytes))
             return true;
     }
     std::lock_guard<ps2x::RecursiveMutex> lock(m_stateMutex);

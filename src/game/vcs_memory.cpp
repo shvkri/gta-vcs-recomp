@@ -41,10 +41,19 @@ namespace vcs::memory
         constexpr uint32_t kReserve = 2u * 1024u * 1024u;
 
         constexpr uint32_t kPacketHeap = 0x006F3DB8u; // the world sectors' cached packets (game-internals.md 9j)
+        constexpr uint32_t kBeginPacketHalf = 0x00317C38u; // FUN_00317C38(0x520F90): initialize active DMA buffer half
+        constexpr uint32_t kKickChain = 0x00272268u;       // FUN_00272268(chainStart, 1): kick DMA chain
+        constexpr uint32_t kKickReturn = 0x00317A44u;      // caller inside FUN_003179A0 closing/kicking 0x520F90 half
+        constexpr uint32_t kPacketUsed = 0x00476770u;      // FUN_00476770(buffer): bytes used in active half
+        constexpr uint32_t kPacketRoom = 0x00478628u;      // FUN_00478628(buffer): bytes remaining in active half
 
         PS2Runtime::RecompiledFunction g_original = nullptr;
         PS2Runtime::RecompiledFunction g_originalRemove = nullptr;
         PS2Runtime::RecompiledFunction g_originalBuild = nullptr;
+        PS2Runtime::RecompiledFunction g_originalBeginHalf = nullptr;
+        PS2Runtime::RecompiledFunction g_originalKickChain = nullptr;
+        PS2Runtime::RecompiledFunction g_originalPacketUsed = nullptr;
+        PS2Runtime::RecompiledFunction g_originalPacketRoom = nullptr;
         std::atomic<uint64_t> g_capSkips{0};
         std::atomic<int> g_megabytes{30}; // Default to 30 MB streaming heap on PC
         std::atomic<uint32_t> g_end{0};
@@ -108,6 +117,71 @@ namespace vcs::memory
             }
             g_originalRemove(rdram, ctx, runtime);
         }
+
+        // Redirect 0x00520F90's two data halves to kPacketBufferBase (2 x 2 MB) after original initialization when enabled.
+        PS2_GUEST_CC void beginPacketHalf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t obj = GPR_U32(ctx, 4);
+            const bool unset = isMainPacketBuffer(obj) && rd32(rdram, obj + 0x14u) == 0xFFFFFFFFu;
+            g_originalBeginHalf(rdram, ctx, runtime);
+            if (!unset || !expandedPacketBuffer())
+                return;
+            const uint32_t half = rd32(rdram, obj + 0x14u);
+            if (half > 1u)
+                return;
+            const uint32_t base = packetHalfBase(obj, half);
+            wr32(rdram, obj + 0x18u, base);
+            wr32(rdram, obj + 0x1Cu, base + kPacketHalfBytes);
+            static bool logged = false;
+            if (!logged)
+            {
+                logged = true;
+                std::fprintf(stderr, "[memory] packet buffer: 2 x %u KB at 0x%08x (the game's: 2 x %u KB at 0x%08x)\n",
+                             kPacketHalfBytes / 1024u, kPacketBufferBase, kGuestPacketHalfBytes / 1024u, kGuestPacketBuffer);
+            }
+        }
+
+        // FUN_003179A0 passes the guest half address (0x520FB0 / 0x607620) to FUN_00272268($a0, 1); rewrite to expanded half.
+        PS2_GUEST_CC void kickPacketChain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            if (expandedPacketBuffer() && GPR_U32(ctx, 31) == kKickReturn)
+            {
+                const uint32_t a0 = GPR_U32(ctx, 4) & PS2_RAM_MASK;
+                for (uint32_t h = 0; h < 2u; ++h)
+                {
+                    if (a0 == kGuestPacketBuffer + 0x20u + h * kGuestPacketHalfBytes)
+                    {
+                        SET_GPR_U32(ctx, 4, packetHalfBase(kGuestPacketBuffer, h));
+                        break;
+                    }
+                }
+            }
+            g_originalKickChain(rdram, ctx, runtime);
+        }
+
+        PS2_GUEST_CC void packetUsedHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t obj = GPR_U32(ctx, 4);
+            if (expandedPacketBuffer() && isMainPacketBuffer(obj))
+            {
+                SET_GPR_U64(ctx, 2, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(packetGuestUsed(rdram, obj)))));
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
+            g_originalPacketUsed(rdram, ctx, runtime);
+        }
+
+        PS2_GUEST_CC void packetRoomHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+        {
+            const uint32_t obj = GPR_U32(ctx, 4);
+            if (expandedPacketBuffer() && isMainPacketBuffer(obj))
+            {
+                SET_GPR_U64(ctx, 2, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(packetSpace(rdram, obj)))));
+                ctx->pc = GPR_U32(ctx, 31);
+                return;
+            }
+            g_originalPacketRoom(rdram, ctx, runtime);
+        }
     }
 
     uint32_t extendedUsedEnd() { return g_end.load(std::memory_order_relaxed); }
@@ -147,6 +221,14 @@ namespace vcs::memory
             runtime.replaceFunction(kRemoveLeastUsed, &removeLeastUsed);
         if ((g_originalBuild = runtime.lookupFunction(kBuildHeap)))
             runtime.replaceFunction(kBuildHeap, &buildHeap);
+        if ((g_originalBeginHalf = runtime.lookupFunction(kBeginPacketHalf)))
+            runtime.replaceFunction(kBeginPacketHalf, &beginPacketHalf);
+        if ((g_originalKickChain = runtime.lookupFunction(kKickChain)))
+            runtime.replaceFunction(kKickChain, &kickPacketChain);
+        if (!std::getenv("VCS_TRACE_PACKETS") && (g_originalPacketUsed = runtime.lookupFunction(kPacketUsed)))
+            runtime.replaceFunction(kPacketUsed, &packetUsedHook);
+        if ((g_originalPacketRoom = runtime.lookupFunction(kPacketRoom)))
+            runtime.replaceFunction(kPacketRoom, &packetRoomHook);
         // memstate -> ok streaming=<base>,<size>,<in use> main=<size>,<in use> cap_skips=<n> (bytes; heap +0xC first block,
         // +0 size, +0x14 used; n: the 51-cap's unloads skipped)
         ps2control::addCommand("memstate", [](const std::string &, ps2control::Reply reply) {

@@ -39,6 +39,7 @@
 #include "game/vcs_freecam.h"
 #include "game/vcs_frontend.h"
 #include "game/vcs_hud.h"
+#include "game/vcs_memory.h"
 #include "game/vcs_physics_timing.h"
 #include "game/vcs_prompts.h"
 #include "game/vcs_renderer_native.h"
@@ -1483,20 +1484,34 @@ namespace
     }
 
     // VCS_TRACE_PACKETS=1: FUN_00476770(buffer) returns the bytes used in the current half of a double-buffered DMA
-    // packet buffer (halves of 0xE6670). Draw code skips work once fewer than ~0x12C00 bytes are left; log the
-    // peak use and how often that limit was reached, every 2 s.
+    // packet buffer (halves of 0xE6670 on PS2, expanded to 2 x 2 MB at 0x07800000 on PC). Draw code skips work once
+    // fewer than ~0x12C00 bytes are left; log the raw peak use and how often that limit was reached, every 2 s.
     PS2_GUEST_CC void tracePacketUse(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         static std::map<uint32_t, uint32_t> peak;
         static uint64_t calls = 0, nearFull = 0;
         static auto last = ps2x::hostNow();
         const uint32_t buffer = GPR_U32(ctx, 4);
-        FUN_00476770_0x476770(rdram, ctx, runtime);
-        const uint32_t used = GPR_U32(ctx, 2);
+        uint32_t rawUsed = 0;
+        uint32_t avail = 0;
+        if (vcs::memory::expandedPacketBuffer() && vcs::memory::isMainPacketBuffer(buffer))
+        {
+            rawUsed = vcs::memory::packetUsedRaw(rdram, buffer);
+            avail = vcs::memory::packetSpace(rdram, buffer);
+            const uint32_t guestUsed = vcs::memory::packetGuestUsed(rdram, buffer);
+            SET_GPR_U64(ctx, 2, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(guestUsed))));
+            ctx->pc = GPR_U32(ctx, 31);
+        }
+        else
+        {
+            FUN_00476770_0x476770(rdram, ctx, runtime);
+            rawUsed = GPR_U32(ctx, 2);
+            avail = rawUsed < vcs::memory::kGuestPacketHalfBytes ? (vcs::memory::kGuestPacketHalfBytes - rawUsed) : 0u;
+        }
         ++calls;
-        nearFull += (0xE6670u - used <= 0x12BFFu) ? 1u : 0u;
+        nearFull += (avail <= 0x12BFFu) ? 1u : 0u;
         uint32_t &p = peak[buffer];
-        p = std::max(p, used);
+        p = std::max(p, rawUsed);
         const auto now = ps2x::hostNow();
         if (now - last < std::chrono::seconds(2))
             return;
@@ -1504,7 +1519,7 @@ namespace
         std::fprintf(stderr, "[packets] %llu checks, %llu near full; peak use:", (unsigned long long)calls, (unsigned long long)nearFull);
         for (const auto &[b, u] : peak)
             std::fprintf(stderr, " 0x%x=%u KB", b, u >> 10);
-        std::fprintf(stderr, " (of %u KB)\n", 0xE6670u >> 10);
+        std::fprintf(stderr, " (of %u KB)\n", vcs::memory::packetHalfBytes() >> 10);
         peak.clear();
         calls = nearFull = 0;
     }

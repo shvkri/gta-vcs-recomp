@@ -1,5 +1,6 @@
 #include "game/vcs_renderer_native.h"
 #include "game/vcs_display.h"
+#include "game/vcs_memory.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -3308,14 +3309,7 @@ namespace
     {
         CheckpointDeferGuard deferGuard;
         CallArgsBackup bak(ctx);
-        uint32_t dmaHead = 0u;
-        if (!callU32_1(rdram, ctx, runtime, FUN_00476770_0x476770, 0x00476770u, 0x0035D640u, 0x00520F90u, dmaHead))
-        {
-            deferGuard.popNow();
-            bak.restoreArgsAndFrame(ctx);
-            return false;
-        }
-        if ((0x000E6670u - dmaHead) <= 0x00012BFFu)
+        if (vcs::memory::packetSpace(rdram, 0x00520F90u) <= 0x00012BFFu)
         {
             bak.restoreSavedOnly(ctx);
             return true;

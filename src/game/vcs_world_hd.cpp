@@ -91,6 +91,12 @@ namespace vcs::world_hd
         constexpr float kKeepMargin = 110.0f;
 
         std::atomic<int> g_radius{0};
+        std::atomic<int> g_dynCap{3};
+        int activeRadius()
+        {
+            return std::min(std::clamp(g_radius.load(std::memory_order_relaxed), 0, 3),
+                            std::clamp(g_dynCap.load(std::memory_order_relaxed), 1, 3));
+        }
         uint8_t *g_ram = nullptr;
         PS2Runtime::RecompiledFunction g_choose = nullptr, g_areaForPosition = nullptr, g_swap = nullptr, g_drop = nullptr,
                                        g_flush = nullptr, g_draw = nullptr, g_sector = nullptr, g_levelLoad = nullptr;
@@ -1995,7 +2001,7 @@ namespace vcs::world_hd
                 g_arenaReady = true;
             }
             g_arena.settle(g_frame);
-            const int radius = std::clamp(g_radius.load(std::memory_order_relaxed), 0, 3);
+            const int radius = activeRadius();
             if (!levelUsable())
                 return;
             const uint32_t current = rd32(g_level + 0x248u);
@@ -2165,11 +2171,10 @@ namespace vcs::world_hd
         }
 
         // ---- hooks: the work before the original (DECISIONS.md, hooks on recompiled functions) ----
-        // FUN_00476770: bytes used in the frame's packet buffer (two of 0xE6670, filled from both ends)
+        // FUN_00476770: bytes used in the frame's packet buffer (actual bytes across both ends)
         uint32_t bufferUsed()
         {
-            const uint32_t base = kPacketBuffer + rd32(kPacketBuffer + 0x14u) * 0xE6670u + 0x20u;
-            return ((rd32(kPacketBuffer + 0x18u) - (base - 0x10u)) >> 4) * 0x10u + (base + 0xE6670u - rd32(kPacketBuffer + 0x1Cu));
+            return vcs::memory::packetUsedRaw(g_ram, kPacketBuffer);
         }
 
         // counts only (FUN_00240ED8 returns at once when fewer than 0x12C00 bytes are free)
@@ -2420,7 +2425,7 @@ namespace vcs::world_hd
                 noteDrawn(getRegU32(ctx, 5), "draw");
             const uint32_t used = bufferUsed();
             g_sectorCalls.fetch_add(1, std::memory_order_relaxed);
-            if (0xE6670u - used < 0x12C00u)
+            if (vcs::memory::packetSpace(g_ram, kPacketBuffer) < 0x12C00u)
                 g_sectorSkips.fetch_add(1, std::memory_order_relaxed);
             if (used > g_bufferPeak.load(std::memory_order_relaxed))
                 g_bufferPeak.store(used, std::memory_order_relaxed);
@@ -2664,7 +2669,8 @@ namespace vcs::world_hd
         }
     } // namespace
 
-    int radius() { return g_radius.load(std::memory_order_relaxed); }
+    int radius() { return activeRadius(); }
+    void setDynamicCap(int maxRadius) { g_dynCap.store(std::clamp(maxRadius, 1, 3), std::memory_order_relaxed); }
 
     void registerSettings()
     {

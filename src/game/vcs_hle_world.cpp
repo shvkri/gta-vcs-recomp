@@ -2229,27 +2229,34 @@ namespace
             key = hashQwords(vu, uvBase, count, key);
             key = hashQwords(vu, colBase, count, key);
             d.meshKey = key;
-            static thread_local std::vector<uint8_t> verts;
-            verts.resize(size_t(count) * 32u);
-            for (uint32_t i = 0; i < count; ++i)
+            if (!t_meshCapture && ps2hle::gs()->hasCachedNative(d))
             {
-                const Vec4 pos = itof(loadI(vu, posBase + i)), uv = itof(loadI(vu, uvBase + i));
-                const IVec4 col = loadI(vu, colBase + i);
-                uint8_t *v = verts.data() + size_t(i) * 32u;
-                std::memcpy(v, pos.v, 12);
-                std::memcpy(v + 12, uv.v, 12);
-                const uint32_t rgba = (uint32_t(col.v[0]) & 0xFF) | ((uint32_t(col.v[1]) & 0xFF) << 8) | ((uint32_t(col.v[2]) & 0xFF) << 16) |
-                                      ((uint32_t(col.v[3]) & 0xFF) << 24);
-                std::memcpy(v + 24, &rgba, 4);
-                std::memset(v + 28, 0, 4);
+                d.vertices = nullptr;
             }
-            d.vertices = verts.data();
-            if (vcs::hleworld::WorldMesh *capture = t_meshCapture) // recording a block for the RSL world replay
+            else
             {
-                capture->valid = true;
-                capture->key = d.meshKey;
-                capture->count = count;
-                capture->vertices = verts;
+                static thread_local std::vector<uint8_t> verts;
+                verts.resize(size_t(count) * 32u);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const Vec4 pos = itof(loadI(vu, posBase + i)), uv = itof(loadI(vu, uvBase + i));
+                    const IVec4 col = loadI(vu, colBase + i);
+                    uint8_t *v = verts.data() + size_t(i) * 32u;
+                    std::memcpy(v, pos.v, 12);
+                    std::memcpy(v + 12, uv.v, 12);
+                    const uint32_t rgba = (uint32_t(col.v[0]) & 0xFF) | ((uint32_t(col.v[1]) & 0xFF) << 8) | ((uint32_t(col.v[2]) & 0xFF) << 16) |
+                                          ((uint32_t(col.v[3]) & 0xFF) << 24);
+                    std::memcpy(v + 24, &rgba, 4);
+                    std::memset(v + 28, 0, 4);
+                }
+                d.vertices = verts.data();
+                if (vcs::hleworld::WorldMesh *capture = t_meshCapture) // recording a block for the RSL world replay
+                {
+                    capture->valid = true;
+                    capture->key = d.meshKey;
+                    capture->count = count;
+                    capture->vertices = verts;
+                }
             }
         }
         t_meshCapture = nullptr;
@@ -2580,17 +2587,24 @@ namespace
             key = hashQwords(vu, nrmBase, count, key);
         }
         d.meshKey = key;
-        static thread_local std::vector<uint8_t> verts;
-        verts.resize(size_t(count) * 48u);
-        for (uint32_t i = 0; i < count; ++i)
+        if (ps2hle::gs()->hasCachedNative(d))
         {
-            uint8_t *v = verts.data() + size_t(i) * 48u;
-            std::memcpy(v, itof(loadI(vu, posBase + i)).v, 12);
-            std::memcpy(v + 12, itof(loadI(vu, uvBase + i)).v, 12);
-            std::memcpy(v + 24, itof(loadI(vu, nrmBase + i)).v, 12);
-            std::memset(v + 36, 0, 12);
+            d.vertices = nullptr;
         }
-        d.vertices = verts.data();
+        else
+        {
+            static thread_local std::vector<uint8_t> verts;
+            verts.resize(size_t(count) * 48u);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint8_t *v = verts.data() + size_t(i) * 48u;
+                std::memcpy(v, itof(loadI(vu, posBase + i)).v, 12);
+                std::memcpy(v + 12, itof(loadI(vu, uvBase + i)).v, 12);
+                std::memcpy(v + 24, itof(loadI(vu, nrmBase + i)).v, 12);
+                std::memset(v + 36, 0, 12);
+            }
+            d.vertices = verts.data();
+        }
         float *k = d.constants;
         Vec4 m[4];
         foldMatrix(vu, 28, m);
@@ -2850,12 +2864,10 @@ namespace
         verts.resize(size_t(lp.count) * 48u);
         for (uint32_t i = 0; i < lp.count; ++i)
         {
-            alignas(16) float uvf[4];
             const __m128i uvi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(vu + ((lp.uvBase + i) & (kQwords - 1u)) * 16u));
-            _mm_store_ps(uvf, _mm_cvtepi32_ps(uvi));
             float *vf = reinterpret_cast<float *>(verts.data() + size_t(i) * 48u);
             _mm_storeu_ps(vf, _mm_load_ps(lp.pos[i]));
-            _mm_storeu_ps(vf + 3, _mm_load_ps(uvf));
+            _mm_storeu_ps(vf + 3, _mm_cvtepi32_ps(uvi));
             _mm_storeu_ps(vf + 6, _mm_load_ps(lp.nrm[i]));
             vf[9] = 0.0f;
             vf[10] = 0.0f;

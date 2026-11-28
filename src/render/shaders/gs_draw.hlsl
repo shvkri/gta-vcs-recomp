@@ -481,7 +481,7 @@ PSOut ps_main(VSOut i)
         else if (atst == 7) passed = a != r;
     }
     if (atstArefAfailRt.z == 0 && !passed) discard;
-    if (atstArefAfailRt.z == 1 && passed) discard;
+    if (atstArefAfailRt.z == 1 && (passed || (linearIipFgeAte.w == 1 && c.a < filterDest.z))) discard;
     const int bc = blendCPremul.x;
     const float cf = (bc == 0) ? c.a / 128.0 : ((bc == 2) ? targetRtFix.w / 128.0 : 1.0);
     float3 rgb = c.rgb;

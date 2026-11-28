@@ -1,6 +1,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include "game/vcs_rsl_render_native.h"
+#include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -102,8 +103,6 @@ namespace
     constexpr uint32_t kRimMaskFlag = 0x004CD57Cu;
     constexpr uint32_t kFrustumResult = 0x004CD580u;
     constexpr uint32_t kRslAlphaRef = 0x004E4878u;
-
-    constexpr uint32_t kGuestPacketEnd = 0x000E6670u;
 
     struct Vu0RoundGuard
     {
@@ -377,17 +376,12 @@ namespace
 
     inline uint32_t pktAvailRaw(const uint8_t *rdram, uint32_t pktHdr) noexcept
     {
-        const uint32_t sizeOrFlags = rd32(rdram, pktHdr + 0x14u);
-        const uint32_t cur = rd32(rdram, pktHdr + 0x18u);
-        const uint32_t tail = rd32(rdram, pktHdr + 0x1Cu);
-        const int32_t used = static_cast<int32_t>(cur - ((pktHdr + 0x10u) + sizeOrFlags * kGuestPacketEnd)) >> 4;
-        const uint32_t total = (pktHdr + 0x20u + sizeOrFlags * kGuestPacketEnd) + kGuestPacketEnd - tail;
-        return total + static_cast<uint32_t>(used << 4);
+        return vcs::memory::packetGuestUsed(rdram, pktHdr);
     }
 
     inline uint32_t pktAvail(const uint8_t *rdram, uint32_t pktHdr) noexcept
     {
-        return kGuestPacketEnd - pktAvailRaw(rdram, pktHdr);
+        return vcs::memory::packetSpace(rdram, pktHdr);
     }
 
     inline void dirtyOr(uint8_t *rdram, uint32_t mask) noexcept

@@ -43,6 +43,7 @@
 #include "game/vcs_distant.h"
 
 #include "game/vcs_memory.h"
+#include "game/vcs_world_hd.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_control.h"
@@ -339,16 +340,108 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             }
         }
 
-        // The population's frame-rate target (Graphics > Distance and population): each car and ped above the game's own
-        // numbers costs the game thread (its AI, collision, animation, the render setup) and the main thread (its draws
-        // into D3D11) - on the player's machine the densest streets fell to 30-50 fps. g_budget (0..1) takes the
-        // densities from the sliders' (1) towards the game's own numbers (0) - never the distances: the player saw the
-        // spawns come close and the far traffic go when they shrank too. The game frame's period, averaged over ~0.5 s,
-        // above the target takes it down, met brings it back. The caps follow; cars change all the time, peds linger,
-        // so the peds above the cap fade out, the farthest out of view first (trimCrowd). Off: 1.
+        // The population & dynamic draw-distance frame-rate target (Graphics > Distance and population): when the
+        // measured frame/build time exceeds the target, `g_budget` scales crowds toward the game's numbers and, when
+        // dynamic draw distance (`world.dynamic_distance`) is enabled, `g_distBudget` (0..1) progressively trims small
+        // prop range, ped render distance, model detail, HD city radius, and far view distance to hold the target FPS.
         std::atomic<int> g_fpsTarget{60};
-        uint64_t g_lastFrameNs = 0, g_windowNs = 0;
+        std::atomic<int> g_dynDist{1};
+        float g_distBudget = 1.0f;
+        int g_hdCap = 3;
+        uint64_t g_lastFrameNs = 0, g_windowNs = 0, g_lastDistDownNs = 0, g_lastHdChangeNs = 0;
         uint32_t g_windowFrames = 0;
+        bool dynamicDistActive()
+        {
+            return g_dynDist.load(std::memory_order_relaxed) != 0 && g_fpsTarget.load(std::memory_order_relaxed) > 0 &&
+                   g_distBudget < 0.999f;
+        }
+        float effectiveView()
+        {
+            const float raw = percent(g_view);
+            if (raw <= 1.0f || !dynamicDistActive())
+                return raw;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            if (b >= 0.65f)
+                return raw;
+            const float midFloor = std::max(std::min(raw, 3.5f), 0.55f * raw);
+            if (b >= 0.30f)
+            {
+                const float t = (0.65f - b) / 0.35f;
+                return raw + (midFloor - raw) * t;
+            }
+            const float lowFloor = std::max(std::min(raw, 2.2f), 0.25f * raw);
+            const float t = (0.30f - b) / 0.30f;
+            return midFloor + (lowFloor - midFloor) * t;
+        }
+        float effectiveDetail()
+        {
+            const float rawD = percent(g_detail), v = effectiveView();
+            if (rawD <= 1.0f || !dynamicDistActive())
+                return rawD;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            const float t = std::clamp((1.0f - b) / 0.70f, 0.0f, 1.0f);
+            const float scaled = 1.0f + (rawD - 1.0f) * (1.0f - 0.85f * t);
+            return std::clamp(scaled, 1.0f, std::max(1.0f, v));
+        }
+        float effectivePropFloor(float viewFactor)
+        {
+            if (viewFactor <= 1.0f)
+                return 0.0f;
+            const float base = std::clamp(180.0f * viewFactor, 180.0f, 400.0f);
+            if (!dynamicDistActive())
+                return base;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            float cap;
+            if (b >= 0.65f)
+                cap = 130.0f + (400.0f - 130.0f) * ((b - 0.65f) / 0.35f);
+            else if (b >= 0.30f)
+                cap = 70.0f + (130.0f - 70.0f) * ((b - 0.30f) / 0.35f);
+            else
+                cap = 40.0f + (70.0f - 40.0f) * (b / 0.30f);
+            return std::min(base, cap);
+        }
+        float effectivePedDrawCap()
+        {
+            if (!dynamicDistActive())
+                return 1e9f;
+            const float b = std::clamp(g_distBudget, 0.0f, 1.0f);
+            if (b >= 0.90f)
+                return 1e9f;
+            if (b >= 0.65f)
+                return 130.0f + (200.0f - 130.0f) * ((b - 0.65f) / 0.25f);
+            return 70.0f + (130.0f - 70.0f) * (b / 0.65f);
+        }
+        void syncHdDynamicCap(uint64_t nowNs)
+        {
+            const bool on = g_dynDist.load(std::memory_order_relaxed) != 0 && g_fpsTarget.load(std::memory_order_relaxed) > 0;
+            if (!on)
+            {
+                if (g_hdCap != 3)
+                {
+                    g_hdCap = 3;
+                    vcs::world_hd::setDynamicCap(3);
+                }
+                return;
+            }
+            const float b = g_distBudget;
+            int nextCap = g_hdCap;
+            const int downCap = (b < 0.35f) ? 1 : (b < 0.62f) ? 2 : 3;
+            if (downCap < g_hdCap)
+                nextCap = downCap;
+            else if (g_hdCap < 3 && nowNs - g_lastHdChangeNs >= 2000000000ull)
+            {
+                if (g_hdCap == 1 && b >= 0.72f)
+                    nextCap = 2;
+                else if (g_hdCap == 2 && b >= 0.86f)
+                    nextCap = 3;
+            }
+            if (nextCap != g_hdCap)
+            {
+                g_hdCap = nextCap;
+                g_lastHdChangeNs = nowNs;
+                vcs::world_hd::setDynamicCap(g_hdCap);
+            }
+        }
         void updateBudget()
         {
             const uint64_t now = static_cast<uint64_t>(
@@ -356,25 +449,44 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             const uint64_t period = g_lastFrameNs ? now - g_lastFrameNs : 0;
             g_lastFrameNs = now;
             const int target = g_fpsTarget.load(std::memory_order_relaxed);
+            const bool dynDist = g_dynDist.load(std::memory_order_relaxed) != 0;
             if (target <= 0)
             {
                 g_budget = 1.0f;
+                g_distBudget = 1.0f;
+                syncHdDynamicCap(now);
                 return;
+            }
+            if (!dynDist)
+            {
+                g_distBudget = 1.0f;
+                syncHdDynamicCap(now);
             }
             if (!period || period > 250000000u) // a pause, a load: not the crowd's
                 return;
             g_windowNs += period;
-            if (++g_windowFrames < 8 || g_windowNs < 500000000u)
+            if (++g_windowFrames < 8 || g_windowNs < 450000000u)
                 return;
-            const double ms = g_windowNs / 1e6 / g_windowFrames, goal = 1000.0 / target;
+            const double wallMs = g_windowNs / 1e6 / g_windowFrames, goal = 1000.0 / target;
+            const bool hasHeadroom = wallMs <= goal * 1.015;
             g_windowNs = 0;
             g_windowFrames = 0;
-            // down below ~96 % of the target, up while it is met (an external cap - a driver's - may hold the frame rate
-            // right at the target: that counts as met)
-            if (ms > goal * 1.04)
-                g_budget = std::max(0.0f, g_budget - (ms > goal * 1.25 ? 0.15f : 0.05f));
-            else if (ms < goal * 0.99)
+            if (wallMs > goal * 1.04)
+            {
+                g_budget = std::max(0.0f, g_budget - (wallMs > goal * 1.25 ? 0.15f : 0.05f));
+                if (dynDist)
+                {
+                    g_distBudget = std::max(0.0f, g_distBudget - (wallMs > goal * 1.25 ? 0.10f : 0.04f));
+                    g_lastDistDownNs = now;
+                }
+            }
+            else if (hasHeadroom)
+            {
                 g_budget = std::min(1.0f, g_budget + 0.02f);
+                if (dynDist && now - g_lastDistDownNs >= 1200000000ull)
+                    g_distBudget = std::min(1.0f, g_distBudget + 0.03f);
+            }
+            syncHdDynamicCap(now);
         }
 
         // Peds above the cap (0x488008) fade out and go - the flag CPopulation's removal sets (+0x1C8 bit 63, bFadeOut; it
@@ -658,7 +770,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             g_lastCamX = cx;
             g_lastCamY = cy;
 
-            wrf(kLodDistScale, percent(g_view));
+            wrf(kLodDistScale, effectiveView());
             applyDensity();
             g_genFresh = true;
             if (percent(g_population) != 1.0f || g_genTouched)
@@ -680,8 +792,8 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         constexpr uint32_t kVisibilityInit = 0x0036EBF8u;
         bool visibilityInit(uint8_t *rdram, R5900Context *ctx)
         {
-            const float view = percent(g_view), peds = pedDistance();
-            if (view == 1.0f && peds == 1.0f)
+            const float view = effectiveView(), peds = pedDistance(), dynPedCap = effectivePedDrawCap();
+            if (view == 1.0f && peds == 1.0f && dynPedCap >= 1e8f)
                 return false;
             const uint32_t camera = GPR_U32(ctx, 4);
             wr32(0x00488E08u, static_cast<int32_t>(camera));
@@ -693,7 +805,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             wrf(0x004CD5C0u, camMode == 1 || camMode == 0x25 ? 1e6f : own * (own * 400.0f));
             // [probe] VCS_PED_DRAW_MAX=<m>: peds drawn no farther than that (what drawing the far crowd costs)
             static const float pedDrawMax = envFloat("VCS_PED_DRAW_MAX", 1e9f);
-            const float pedDraw = std::min(70.0f * ped, pedDrawMax) / 70.0f;
+            const float pedDraw = std::min(70.0f * ped, std::min(pedDrawMax, dynPedCap)) / 70.0f;
             wrf(0x004CD5D8u, pedDraw * (pedDraw * 4900.0f));
             wrf(0x004CD5CCu, pedDraw * (pedDraw * 4900.0f));
             wrf(0x004CD5BCu, gen * (gen * 4900.0f));
@@ -921,7 +1033,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         // them to the primary opaque/transparent render lists (0x744AC0/0x742B80), eliminating the 30m pop-in wall.
         PS2_GUEST_CC void atomicFromDistance(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const float view = percent(g_view), detail = percent(g_detail);
+            const float view = effectiveView(), detail = effectiveDetail();
             g_rdram = rdram;
             const uint32_t mi = GPR_U32(ctx, 4);
             const float distance = ctx->f[12];
@@ -936,7 +1048,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                 const float viewFactor = view;
                 const float baseLod = count > 0 ? rdf(mi + 0x2Cu) : 0.0f;
                 const bool isSmallProp = (baseLod <= 80.0f) || ((flags & 0x6040u) != 0);
-                const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(180.0f * viewFactor, 180.0f, 400.0f) : 0.0f;
+                const float propFloor = isSmallProp ? effectivePropFloor(viewFactor) : 0.0f;
                 const float last = count > 0 ? std::max(rdf(mi + 0x2Cu + 4u * static_cast<uint32_t>(count - 1)) * mult, isSmallProp ? propFloor : 0.0f) : 0.0f;
                 for (int i = (flags & 8u) ? (flags & 3u) : 0; i < count; ++i)
                 {
@@ -1001,7 +1113,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         // rooftop clutter, satellite dishes, antennas, and storefront signs pop abruptly at 25m-40m.
         PS2_GUEST_CC void func3A53E0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const float view = percent(g_view);
+            const float view = effectiveView();
             g_rdram = rdram;
             const uint32_t mi = GPR_U32(ctx, 4);
             const float distance = ctx->f[12];
@@ -1022,7 +1134,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
                     const float viewFactor = view;
                     const float baseLod = rdf(mi + 0x2Cu);
                     const bool isSmallProp = (baseLod <= 80.0f) || ((flags & 0x6040u) != 0);
-                    const float propFloor = (viewFactor > 1.0f && isSmallProp) ? std::clamp(180.0f * viewFactor, 180.0f, 400.0f) : 0.0f;
+                    const float propFloor = isSmallProp ? effectivePropFloor(viewFactor) : 0.0f;
                     const float limit = std::max(rdf(mi + 0x2Cu + 4u * static_cast<uint32_t>(idx)) * mult, propFloor);
                     if (distance < limit)
                     {
@@ -1077,7 +1189,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         PS2_GUEST_CC void largestLodDistance(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t ra = GPR_U32(ctx, 31);
-            const float viewFactor = percent(g_view);
+            const float viewFactor = effectiveView();
 
             g_largestLodDistance(rdram, ctx, runtime);
 
@@ -1123,7 +1235,7 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
         {
             const uint32_t ent = GPR_U32(ctx, 4);
             g_setupEntityVisibility(rdram, ctx, runtime);
-            const float viewFactor = percent(g_view);
+            const float viewFactor = effectiveView();
             if (viewFactor > 1.0f && GPR_U32(ctx, 2) == 2u)
             {
                 SET_GPR_U32(ctx, 2, 1u);
@@ -2249,14 +2361,46 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             s.key = "world.fps_target";
             s.page = "Graphics";
             s.section = "Distance and population (experimental)";
-            s.label = "Population frame-rate target";
-            s.help = "Below this frame rate the cars and people beyond the original's are fewer until it is met again "
-                     "(the densities are then the most the machine keeps up with). Off: always the sliders' numbers.";
+            s.label = "Frame-rate target";
+            s.help = "Below this frame rate, crowds trim toward the game's numbers and (with Dynamic draw distance on) "
+                     "prop range, model detail, HD city radius and view distance scale down smoothly until the target is met. "
+                     "Off: always keep the sliders fixed.";
             s.type = settings::Type::Choice;
             s.choices = {{"Off", 0}, {"45", 45}, {"60", 60}, {"70", 70}, {"90", 90}, {"120", 120}, {"144", 144}};
             s.defaultValue = 60;
             s.env = "VCS_POPULATION_FPS";
-            s.onChange = [](int v) { g_fpsTarget.store(v, std::memory_order_relaxed); };
+            s.onChange = [](int v) {
+                g_fpsTarget.store(v, std::memory_order_relaxed);
+                if (v <= 0)
+                {
+                    g_budget = 1.0f;
+                    g_distBudget = 1.0f;
+                    g_hdCap = 3;
+                    vcs::world_hd::setDynamicCap(3);
+                }
+            };
+            settings::add(s);
+        }
+        {
+            settings::Spec s;
+            s.key = "world.dynamic_distance";
+            s.page = "Graphics";
+            s.section = "Distance and population (experimental)";
+            s.label = "Dynamic draw distance";
+            s.help = "Automatically trims small props, detail distance, HD city radius and view distance when frame times exceed "
+                     "the Frame-rate target, restoring them once headroom returns. Off: keep slider distances fixed.";
+            s.type = settings::Type::Toggle;
+            s.defaultValue = 1;
+            s.env = "VCS_DYN_DIST";
+            s.onChange = [](int v) {
+                g_dynDist.store(v != 0 ? 1 : 0, std::memory_order_relaxed);
+                if (!v)
+                {
+                    g_distBudget = 1.0f;
+                    g_hdCap = 3;
+                    vcs::world_hd::setDynamicCap(3);
+                }
+            };
             settings::add(s);
         }
         addSlider("world.vehicle_density", "Vehicle density",
@@ -2516,11 +2660,11 @@ constexpr uint32_t kProcess2dEffects = 0x003C35A8u;
             char text[400];
             std::snprintf(text, sizeof(text),
                           "ok view=%d detail=%d scale=%.3f lod=%.3f gen=%.3f population=%d traffic=%d pedestrians=%d "
-                          "cars=%d/%d peds=%d/%d pools=%u,%u numbers=%.3f,%.3f budget=%.2f peddist=%.2f maxcard=%.0f maxpedd=%.0f",
+                          "cars=%d/%d peds=%d/%d pools=%u,%u numbers=%.3f,%.3f budget=%.2f peddist=%.2f maxcard=%.0f maxpedd=%.0f dyn=%.2f hdcap=%d",
                           g_view.load(), g_detail.load(), rdf(kLodDistScale), rdf(kLodMultiplier), rdf(kGenMultiplier),
                           g_population.load(), g_traffic.load(), g_pedestrians.load(), rd32(kRandomCars), rd32(kMaxCars),
                           rd32(kPeds), rd32(kMaxPeds), poolSize(kPedPool), poolSize(kCarPool), rdf(kCarNumber), rdf(kPedNumber),
-                          g_budget, pedDistance(), maxCarD, maxPedD);
+                          g_budget, pedDistance(), maxCarD, maxPedD, g_distBudget, g_hdCap);
             reply(text);
         });
     }

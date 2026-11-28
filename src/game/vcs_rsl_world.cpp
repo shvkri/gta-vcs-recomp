@@ -3,6 +3,7 @@
 
 #include "game/vcs_distant.h"
 #include "game/vcs_hle_world.h"
+#include "game/vcs_memory.h"
 #include "game/vcs_rsl_native.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_chain_observer.h"
@@ -34,7 +35,6 @@ namespace vcs::rslworld
     namespace
     {
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
-        constexpr uint32_t kPktLo = 0x520F90u, kPktHi = 0x6EDC70u; // the packet buffer (game-internals.md 6i)
         constexpr uint32_t kWorldDraw = 0x002F7EB0u;               // FUN_002F7EB0(geometry, qwc): REF geometry
         constexpr uint32_t kSectorDraw = 0x002409C8u;              // FUN_002409C8(level, sector, pass): a sector's draws
         constexpr uint32_t kSectorCaching = 0x00241060u;           // its return address when FUN_00240ED8 caches its packets
@@ -1475,8 +1475,8 @@ namespace vcs::rslworld
         {
             if (!vcs::rslnative::packetRoom(rdram, bytes, cursor))
                 return false;
-            const uint32_t half = 0x520F90u + rd32(rdram, 0x520F90u + 0x14u) * 0xE6670u + 0x20u;
-            return cursor >= half && cursor + bytes <= half + 0xE6670u;
+            uint32_t half = 0, halfEnd = 0;
+            return vcs::memory::activeHalfBounds(rdram, half, halfEnd) && cursor >= half && cursor + bytes <= halfEnd;
         }
 
         uint32_t g_lastCursor = 0; // step 5h: the cursor after the last hook point / our last write (gaps start here)
@@ -1499,9 +1499,10 @@ namespace vcs::rslworld
         bool appendRefs(uint8_t *rdram, uint32_t at, const RefOp *ops, uint32_t n)
         {
             const uint32_t cursor = rd32(rdram, kPacketCursor);
-            const uint32_t half = 0x520F90u + rd32(rdram, 0x520F90u + 0x14u) * 0xE6670u + 0x20u;
+            uint32_t half = 0, halfEnd = 0;
             const uint32_t bytes = n * 16u;
-            if ((at & 0xFu) != 0u || at < half || at + bytes > cursor || cursor > half + 0xE6670u)
+            if (!vcs::memory::activeHalfBounds(rdram, half, halfEnd) ||
+                (at & 0xFu) != 0u || at < half || at + bytes > cursor || cursor > halfEnd)
                 return false;
             const bool merge = g_openItem >= 0 && at == g_openEnd && size_t(g_openItem) + 1u == g_itemsCurrent.size();
             if (!merge && g_itemsCurrent.size() >= kMaxItems)
@@ -1812,7 +1813,12 @@ namespace vcs::rslworld
                 ++g_gapWhy[3];
                 return;
             }
-            const uint32_t half = 0x520F90u + rd32(rdram, 0x520F90u + 0x14u) * 0xE6670u + 0x20u;
+            uint32_t half = 0, halfEnd = 0;
+            if (!vcs::memory::activeHalfBounds(rdram, half, halfEnd))
+            {
+                ++g_gapWhy[3];
+                return;
+            }
             const uint32_t from = g_lastCursor >= half && g_lastCursor <= cursor ? g_lastCursor : half; // (a new frame: its start)
             if (from >= cursor || (from & 0xFu) != 0u)
             {
@@ -2763,7 +2769,7 @@ namespace vcs::rslworld
         const char *censusWhere(uint32_t a)
         {
             a &= kRamMask;
-            if (a >= kPktLo && a < kPktHi)
+            if (vcs::memory::inPacketBuffer(a))
                 return "packet buffer";
             if (a >= 0x6EDC70u && a < 0xCB7A80u)
                 return "cells / heap";
@@ -2844,7 +2850,7 @@ namespace vcs::rslworld
             key += std::string(" | tag in ") + censusWhere(tagAddr);
             if (qwc)
                 key += std::string(", data in ") + censusWhere(dataAddr);
-            if (censusOrigins() && key.compare(0, 4, "item") != 0 && (tagAddr & kRamMask) >= kPktLo && (tagAddr & kRamMask) < kPktHi)
+            if (censusOrigins() && key.compare(0, 4, "item") != 0 && vcs::memory::inPacketBuffer(tagAddr))
             {
                 // the hook point with the greatest cursor at or before the tag (the origins sorted by cursor at chain start)
                 const uint32_t a = tagAddr & kRamMask;
@@ -2965,7 +2971,7 @@ namespace vcs::rslworld
                     return 0u;
                 }
             }
-            if ((id != 3u && id != 5u) || tagAddr < kPktLo || tagAddr >= kPktHi)
+            if ((id != 3u && id != 5u) || !vcs::memory::inPacketBuffer(tagAddr))
                 return 0u;
             const Draw *want = g_next < g_kicked.size() ? &g_kicked[g_next] : nullptr;
             if (id == 3u)

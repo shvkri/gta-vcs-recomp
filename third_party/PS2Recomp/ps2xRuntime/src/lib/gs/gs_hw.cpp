@@ -627,10 +627,173 @@ namespace
         return count;
     }
 
+    inline bool cutoutAlphaFix()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("PS2X_HW_ALPHA_FIX");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+
+    // [gta-recomp] PS2/PSP foliage & fence cutouts often store black (0,0,0) in a==0 texels and premultiplied-over-black
+    // RGB in semi-transparent edge texels (0 < a < 96), which creates black outlines under straight-alpha blending / bilinear
+    // filtering and darkens/erodes mip chains. Dilate valid RGB into a==0 and lift black-matted edge texels (excluding
+    // intentional black-outlined HUD/font textures) while keeping alpha unchanged. PS2X_HW_ALPHA_FIX=0 disables both.
+    void dilateCutoutEdges(std::vector<uint32_t> &pixels, uint32_t w, uint32_t h)
+    {
+        if (!cutoutAlphaFix() || w < 16u || h < 16u || pixels.size() != size_t(w) * h)
+            return;
+        size_t a0 = 0, a0Blk = 0, core = 0, coreBlk = 0;
+        uint64_t coreMaxSum = 0;
+        for (uint32_t px : pixels)
+        {
+            const uint32_t r = px & 0xFFu, g = (px >> 8) & 0xFFu, b = (px >> 16) & 0xFFu, a = (px >> 24) & 0xFFu;
+            const uint32_t mx = std::max({r, g, b});
+            if (a == 0u)
+            {
+                ++a0;
+                if (mx <= 4u)
+                    ++a0Blk;
+            }
+            else if (a >= 96u)
+            {
+                ++core;
+                if (mx <= 4u)
+                    ++coreBlk;
+                coreMaxSum += mx;
+            }
+        }
+        if (a0 < 16u || core < 16u)
+            return;
+
+        const bool liftBlackFringe = (a0Blk * 4u >= a0 * 3u) && (coreMaxSum >= uint64_t(core) * 20u) && (coreBlk * 8u <= core);
+        std::vector<uint32_t> src = pixels;
+        if (liftBlackFringe)
+        {
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                const uint32_t minSrcA = (pass == 0) ? 96u : 1u;
+                for (uint32_t y = 0; y < h; ++y)
+                {
+                    for (uint32_t x = 0; x < w; ++x)
+                    {
+                        const uint32_t px = src[size_t(y) * w + x];
+                        const uint32_t a = (px >> 24) & 0xFFu;
+                        if (a == 0u || a >= 96u)
+                            continue;
+                        const uint32_t r = px & 0xFFu, g = (px >> 8) & 0xFFu, b = (px >> 16) & 0xFFu;
+                        const uint32_t pmx = std::max({r, g, b});
+                        if (pmx >= 32u)
+                            continue;
+                        uint32_t sumR = 0, sumG = 0, sumB = 0, cnt = 0, bestMax = 0;
+                        bool adjBlackCore = false;
+                        for (int dy = -1; dy <= 1 && !adjBlackCore; ++dy)
+                        {
+                            const int ny = static_cast<int>(y) + dy;
+                            if (ny < 0 || ny >= static_cast<int>(h))
+                                continue;
+                            for (int dx = -1; dx <= 1; ++dx)
+                            {
+                                if (dx == 0 && dy == 0)
+                                    continue;
+                                const int nx = static_cast<int>(x) + dx;
+                                if (nx < 0 || nx >= static_cast<int>(w))
+                                    continue;
+                                const uint32_t np = src[size_t(ny) * w + nx];
+                                const uint32_t na = (np >> 24) & 0xFFu;
+                                const uint32_t nr = np & 0xFFu, ng = (np >> 8) & 0xFFu, nb = (np >> 16) & 0xFFu;
+                                const uint32_t nmx = std::max({nr, ng, nb});
+                                if (na >= 96u && nmx <= 4u)
+                                {
+                                    adjBlackCore = true;
+                                    break;
+                                }
+                                if (na >= minSrcA && nmx >= 20u)
+                                {
+                                    const uint32_t wt = (dx == 0 || dy == 0) ? 2u : 1u;
+                                    sumR += nr * wt;
+                                    sumG += ng * wt;
+                                    sumB += nb * wt;
+                                    cnt += wt;
+                                    bestMax = std::max(bestMax, nmx);
+                                }
+                            }
+                        }
+                        if (!adjBlackCore && cnt > 0u && pmx * 2u < bestMax)
+                        {
+                            const uint32_t nr = (sumR + (cnt >> 1)) / cnt;
+                            const uint32_t ng = (sumG + (cnt >> 1)) / cnt;
+                            const uint32_t nb = (sumB + (cnt >> 1)) / cnt;
+                            pixels[size_t(y) * w + x] = (a << 24) | (nb << 16) | (ng << 8) | nr;
+                        }
+                    }
+                }
+                src = pixels;
+            }
+        }
+
+        std::vector<uint8_t> valid(pixels.size(), 0u);
+        for (size_t i = 0; i < pixels.size(); ++i)
+            valid[i] = ((pixels[i] >> 24) >= 16u) ? 1u : 0u;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            std::vector<uint8_t> nextValid = valid;
+            bool changed = false;
+            for (uint32_t y = 0; y < h; ++y)
+            {
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const size_t idx = size_t(y) * w + x;
+                    if (valid[idx] || (src[idx] >> 24) != 0u)
+                        continue;
+                    uint32_t sumR = 0, sumG = 0, sumB = 0, wsum = 0;
+                    for (int dy = -1; dy <= 1; ++dy)
+                    {
+                        const int ny = static_cast<int>(y) + dy;
+                        if (ny < 0 || ny >= static_cast<int>(h))
+                            continue;
+                        for (int dx = -1; dx <= 1; ++dx)
+                        {
+                            if (dx == 0 && dy == 0)
+                                continue;
+                            const int nx = static_cast<int>(x) + dx;
+                            if (nx < 0 || nx >= static_cast<int>(w))
+                                continue;
+                            const size_t nidx = size_t(ny) * w + nx;
+                            if (!valid[nidx])
+                                continue;
+                            const uint32_t np = src[nidx];
+                            const uint32_t wt = (dx == 0 || dy == 0) ? 2u : 1u;
+                            sumR += (np & 0xFFu) * wt;
+                            sumG += ((np >> 8) & 0xFFu) * wt;
+                            sumB += ((np >> 16) & 0xFFu) * wt;
+                            wsum += wt;
+                        }
+                    }
+                    if (wsum > 0u)
+                    {
+                        const uint32_t nr = (sumR + (wsum >> 1)) / wsum;
+                        const uint32_t ng = (sumG + (wsum >> 1)) / wsum;
+                        const uint32_t nb = (sumB + (wsum >> 1)) / wsum;
+                        pixels[idx] = (nb << 16) | (ng << 8) | nr;
+                        nextValid[idx] = 1u;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed)
+                break;
+            src = pixels;
+            valid.swap(nextValid);
+        }
+    }
+
     // [gta-recomp] The mip chain of a w x h RGBA8 texture, levels 1.. down to 1x1 one after the other: each texel the
     // rounded mean of the 2x2 texels above it (edge texels repeated where a level is 1 wide or high) - what
     // GenerateMips / linear blits made on the GPU before, built on the GS stage instead (PERFORMANCE.md 21: a burst of new
-    // textures was a burst of render-target textures and mip passes on the main thread).
+    // textures was a burst of render-target textures and mip passes on the main thread). When PS2X_HW_ALPHA_FIX!=0 and
+    // alpha varies across the 2x2 quad, RGB is alpha-weighted and cutout edge alpha is softly preserved against erosion.
     void buildMipChain(const std::vector<uint32_t> &base, uint32_t w, uint32_t h, std::vector<uint32_t> &out)
     {
         out.clear();
@@ -641,6 +804,7 @@ namespace
             total += size_t(lw) * lh;
         }
         out.resize(total);
+        const bool alphaAware = cutoutAlphaFix();
         const uint32_t *src = base.data();
         uint32_t *dst = out.data();
         for (uint32_t sw = w, sh = h; sw > 1u || sh > 1u;)
@@ -654,11 +818,37 @@ namespace
                 {
                     const uint32_t x0 = std::min(2u * x, sw - 1u), x1 = std::min(2u * x + 1u, sw - 1u);
                     const uint32_t a = r0[x0], b = r0[x1], c = r1[x0], d = r1[x1];
-                    // two channels at a time in 16-bit lanes: (a + b + c + d + 2) >> 2 per channel
-                    const uint32_t lo = ((a & 0x00FF00FFu) + (b & 0x00FF00FFu) + (c & 0x00FF00FFu) + (d & 0x00FF00FFu) + 0x00020002u) >> 2;
-                    const uint32_t hi = (((a >> 8) & 0x00FF00FFu) + ((b >> 8) & 0x00FF00FFu) + ((c >> 8) & 0x00FF00FFu) +
-                                         ((d >> 8) & 0x00FF00FFu) + 0x00020002u) >> 2;
-                    dst[size_t(y) * dw + x] = (lo & 0x00FF00FFu) | ((hi & 0x00FF00FFu) << 8);
+                    const uint32_t aa = a >> 24, ab = b >> 24, ac = c >> 24, ad = d >> 24;
+                    if (!alphaAware || (aa == ab && ab == ac && ac == ad))
+                    {
+                        // two channels at a time in 16-bit lanes: (a + b + c + d + 2) >> 2 per channel
+                        const uint32_t lo = ((a & 0x00FF00FFu) + (b & 0x00FF00FFu) + (c & 0x00FF00FFu) + (d & 0x00FF00FFu) + 0x00020002u) >> 2;
+                        const uint32_t hi = (((a >> 8) & 0x00FF00FFu) + ((b >> 8) & 0x00FF00FFu) + ((c >> 8) & 0x00FF00FFu) +
+                                             ((d >> 8) & 0x00FF00FFu) + 0x00020002u) >> 2;
+                        dst[size_t(y) * dw + x] = (lo & 0x00FF00FFu) | ((hi & 0x00FF00FFu) << 8);
+                        continue;
+                    }
+                    const uint32_t sumA = aa + ab + ac + ad;
+                    const uint32_t maxA = std::max({aa, ab, ac, ad});
+                    const uint32_t minA = std::min({aa, ab, ac, ad});
+                    uint32_t outA = (sumA + 2u) >> 2;
+                    if (maxA >= 96u && minA <= 16u && outA >= 32u)
+                        outA = (outA * 3u + maxA + 2u) >> 2;
+                    uint32_t outR, outG, outB;
+                    if (sumA > 0u)
+                    {
+                        const uint32_t half = sumA >> 1;
+                        outR = (((a & 0xFFu) * aa + (b & 0xFFu) * ab + (c & 0xFFu) * ac + (d & 0xFFu) * ad) + half) / sumA;
+                        outG = ((((a >> 8) & 0xFFu) * aa + ((b >> 8) & 0xFFu) * ab + ((c >> 8) & 0xFFu) * ac + ((d >> 8) & 0xFFu) * ad) + half) / sumA;
+                        outB = ((((a >> 16) & 0xFFu) * aa + ((b >> 16) & 0xFFu) * ab + ((c >> 16) & 0xFFu) * ac + ((d >> 16) & 0xFFu) * ad) + half) / sumA;
+                    }
+                    else
+                    {
+                        outR = ((a & 0xFFu) + (b & 0xFFu) + (c & 0xFFu) + (d & 0xFFu) + 2u) >> 2;
+                        outG = (((a >> 8) & 0xFFu) + ((b >> 8) & 0xFFu) + ((c >> 8) & 0xFFu) + ((d >> 8) & 0xFFu) + 2u) >> 2;
+                        outB = (((a >> 16) & 0xFFu) + ((b >> 16) & 0xFFu) + ((c >> 16) & 0xFFu) + ((d >> 16) & 0xFFu) + 2u) >> 2;
+                    }
+                    dst[size_t(y) * dw + x] = (outA << 24) | (outB << 16) | (outG << 8) | outR;
                 }
             }
             src = dst;
@@ -1534,8 +1724,11 @@ namespace
                 {
                     const NativeDrawCmd &n = f.nativeDraws[c.index];
                     if (logDraws)
-                        std::fprintf(stderr, "[draw] native kind=%u n=%u mesh=%016llx fbp=%u zbp=%u tme=%u abe=%u fge=%u\n", n.kind, n.drawCount,
-                                     (unsigned long long)n.meshKey, n.s.fbp, n.s.zbp, n.s.tme, n.s.abe, n.s.fge);
+                        std::fprintf(stderr,
+                                     "[draw] native kind=%u n=%u mesh=%016llx fbp=%u zbp=%u tme=%u tex=%016llx %ux%u lin=%u wrap=%u,%u ate=%u atst=%u aref=%u afail=%u abe=%u blend=%u%u%u%u tcc=%u fge=%u zmsk=%u\n",
+                                     n.kind, n.drawCount, (unsigned long long)n.meshKey, n.s.fbp, n.s.zbp, n.s.tme,
+                                     (unsigned long long)n.s.texKey, n.s.tw, n.s.th, n.s.linear, n.s.wms, n.s.wmt, n.s.ate, n.s.atst,
+                                     n.s.aref, n.s.afail, n.s.abe, n.s.ba, n.s.bb, n.s.bc, n.s.bd, n.s.tcc, n.s.fge, n.s.zmsk);
                     hudSceneDraw(n.s.fbp);
                     sources.nativeDraw(n);
                     const bool timed = gpuTimingMarkers();
@@ -3314,6 +3507,23 @@ namespace
                     }
                 }
             }
+            static const bool cutoutTwoPass = [] {
+                const char *e = std::getenv("PS2X_HW_CUTOUT_TWOPASS");
+                return !(e && e[0] == '0');
+            }();
+            if (cutoutTwoPass && cutoutAlphaFix() && !layer && !target && s.fge && ate && (s.atst == 5u || s.atst == 6u) &&
+                afail == 0u && s.aref < 112u && zwrite && s.abe && s.ba == 0u && s.bb == 1u && s.bd == 1u && s.tme &&
+                s.tcc == 1u && tex && !s.texIsRt && !plainTexture && texMinAlpha < 96u)
+            {
+                // [gta-recomp] Foliage/cutout draws left at PS2 default aref=8 zwrite=ON write depth at near-transparent
+                // edge texels (a=8..111), blocking overlapping leaves behind them and trapping sky-colored halos at HD
+                // resolutions. Split into opaque-core Z-write (a >= 112) + Z-write-off fringe blend (origAref <= a < 112).
+                const float minA = static_cast<float>(s.aref) + (s.atst == 6u ? 1.0f : 0.0f);
+                c.atstArefAfailRt[0] = 5;
+                c.atstArefAfailRt[1] = 112;
+                c.filterDest[2] = minA;
+                afail = 1u;
+            }
             if (ate && s.atst != 1u && afail != 0u)
             {
                 // AFAIL other than KEEP: draw the passing pixels normally, the failing ones with the AFAIL mask
@@ -3547,6 +3757,15 @@ namespace
             static const bool on = [] {
                 const char *e = std::getenv("PS2X_HW_MESH_PROMOTE");
                 return !(e && e[0] == '0');
+            }();
+            return on;
+        }
+        static bool lazyMeshOpt()
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("PS2X_HW_LAZY_MESH");
+                const char *v = std::getenv("VCS_HLE_LAZY_MESH");
+                return !(e && e[0] == '0') && !(v && v[0] == '0');
             }();
             return on;
         }
@@ -5874,6 +6093,12 @@ namespace
                    (!draw.instanceCount || (draw.kind == GSNativeDraw::VcsLit && draw.instanceCount <= GSNativeDraw::kMaxInstances));
         }
 
+        bool HasCachedMesh(uint64_t meshKey) const override
+        {
+            return lazyMeshOpt() && m_meshLru.find(meshKey) != m_meshLru.end() &&
+                   m_mergeParticipants.find(meshKey) == m_mergeParticipants.end();
+        }
+
         bool SubmitNative(const GSDrawState &state, const GSNativeDraw &draw) override
         {
             if (!AcceptsNative(draw)) // (the only refusal: the GS stage relies on it)
@@ -5923,6 +6148,21 @@ namespace
             f.nativeVertices += draw.drawCount;
             f.had3d = true;
             ps2hle::g_gsVerticesRecorded += draw.drawCount;
+            if (!draw.vertices && !draw.transient)
+            {
+                auto lru = lazyMeshOpt() ? m_meshLru.find(draw.meshKey) : m_meshLru.end();
+                if (lru == m_meshLru.end())
+                    return false;
+                finishNativeGroup();
+                ++m_meshHits;
+                lru->second = m_frameIndex;
+                f.cmds.push_back({CmdType::NativeDraw, static_cast<uint32_t>(f.nativeDraws.size())});
+                f.nativeDraws.push_back(nd);
+                m_group.frame = nullptr;
+                return true;
+            }
+            if (!draw.vertices)
+                return false;
             if (extendNativeGroup(f, nd, draw))
                 return true;
             finishNativeGroup();
@@ -6137,7 +6377,11 @@ namespace
                 {
                     g.parts.push_back({static_cast<const uint8_t *>(draw.vertices), draw.vertexCount, draw.drawCount, nslot});
                     if (g.members == 1u)
+                    {
+                        noteMergeParticipant(g.key);
                         g.key = mixMeshKey(0x4E4D45524745ull, g.key, p.drawCount);
+                    }
+                    noteMergeParticipant(draw.meshKey);
                     g.key = mixMeshKey(g.key, draw.meshKey, draw.drawCount);
                     ++g.members;
                     p.drawCount += 2u + draw.drawCount;
@@ -6159,7 +6403,11 @@ namespace
             out.insert(out.end(), bytes, bytes + stride);
             out.insert(out.end(), bytes, bytes + size_t(draw.drawCount) * stride);
             if (g.members == 1u)
+            {
+                noteMergeParticipant(g.key);
                 g.key = mixMeshKey(0x4E4D45524745ull, g.key, p.drawCount);
+            }
+            noteMergeParticipant(draw.meshKey);
             g.key = mixMeshKey(g.key, draw.meshKey, draw.drawCount);
             ++g.members;
             p.drawCount += 2u + draw.drawCount;
@@ -7058,6 +7306,7 @@ namespace
                 else
                 {
                     // Compute minAlpha & stochastic suitability BEFORE makeTextureEarly moves tc.pixels to helper thread.
+                    dilateCutoutEdges(tc.pixels, tc.w, tc.h);
                     tc.minAlpha = computeMinAlpha(tc.pixels);
                     tc.stochastic = isStochasticSurface(tc.pixels, tc.w, tc.h);
                     if (tc.stochastic)
@@ -7282,6 +7531,7 @@ namespace
                 }
                 if (job->deferredDecode || job->checkStochastic)
                 {
+                    dilateCutoutEdges(job->pixels, job->w, job->h);
                     job->minAlpha = computeMinAlpha(job->pixels);
                     job->stochastic = isStochasticSurface(job->pixels, job->w, job->h);
                     if (job->stochastic)
@@ -7801,6 +8051,13 @@ namespace
         } m_lastClut;
         static constexpr size_t kMeshSeenSize = 32768u;
         std::vector<uint64_t> m_meshSeen = std::vector<uint64_t>(kMeshSeenSize, 0ull);
+        std::unordered_set<uint64_t> m_mergeParticipants;
+        void noteMergeParticipant(uint64_t key)
+        {
+            if (m_mergeParticipants.size() >= 65536u)
+                m_mergeParticipants.clear();
+            m_mergeParticipants.insert(key);
+        }
         uint64_t m_clutSkipRepeat = 0;
         uint64_t m_meshHits = 0, m_meshPromoted = 0, m_meshTransientFirstSeen = 0, m_meshEvicts = 0;
         uint64_t m_meshWorldMiss = 0, m_meshLitMiss = 0;

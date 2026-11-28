@@ -44,6 +44,12 @@ public:
         return false;
     }
 
+    virtual bool HasCachedMesh(uint64_t meshKey) const
+    {
+        (void)meshKey;
+        return false;
+    }
+
     // [gta-recomp] false: not supported (the caller lets the VU run instead)
     virtual bool SubmitNative(const GSDrawState &state, const GSNativeDraw &draw)
     {

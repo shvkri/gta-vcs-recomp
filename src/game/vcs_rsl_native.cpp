@@ -1,6 +1,7 @@
 // Native RSL packet emitters - see game/vcs_rsl_native.h.
 #include "game/vcs_rsl_native.h"
 
+#include "game/vcs_memory.h"
 #include "game/vcs_rsl_world.h"
 #include "ps2_runtime.h"
 
@@ -18,7 +19,6 @@ namespace vcs::rslnative
         constexpr uint32_t kRamMask = PS2_RAM_MASK;
         constexpr uint32_t kFlush = 0x002F8710u;
         constexpr uint32_t kPacketBuffer = 0x520F90u; // +0x14 half, +0x18 cursor, +0x1C down pointer (game-internals.md 6i)
-        constexpr uint32_t kHalfBytes = 0xE6670u;
         constexpr uint32_t kDirty = 0x4882A0u;      // dirty bits
         constexpr uint32_t kGsQueue = 0x729510u;    // queued GS registers: {value u64, register u64}
         constexpr uint32_t kGsQueueCount = 0x488308u;
@@ -335,12 +335,7 @@ namespace vcs::rslnative
             cursor = rd32(rdram, kPacketBuffer + 0x18u);
             if ((cursor & 0xF0000000u) != 0u || (cursor & 0xFu) != 0u)
                 return false;
-            // FUN_00476770: bytes used in the current half
-            const int32_t base = static_cast<int32_t>(kPacketBuffer + rd32(rdram, kPacketBuffer + 0x14u) * kHalfBytes + 0x20u);
-            const int32_t used = ((static_cast<int32_t>(cursor) - (base - 0x10)) >> 4) * 0x10 +
-                                 ((base + static_cast<int32_t>(kHalfBytes)) - static_cast<int32_t>(rd32(rdram, kPacketBuffer + 0x1Cu)));
-            const int32_t space = static_cast<int32_t>(kHalfBytes) - used;
-            return space >= static_cast<int32_t>(bytes + 0x400u);
+            return vcs::memory::packetSpace(rdram, kPacketBuffer) >= bytes + 0x400u;
         }
 
         void commitState(uint8_t *rdram, const Output &out);
