@@ -302,13 +302,13 @@ Expected: `gpu_selftest` DXBC & SPIR-V headers compile cleanly with exit code `0
 
 ---
 
-### Task 2: Extend RHI Core Header & D3D11 Fallback (`src/rhi/rhi.h` + `rhi_d3d11.cpp`)
+### Task 2: Extend RHI Core Header & D3D11 Fallback (`src/rhi/rhi.h` + `rhi_d3d11.cpp`) — DONE (`acf03b7` -> `0084f63`, Reviewed & Approved)
 
 **Files:**
 - Modify: `D:/Games/vcs-agent/src/rhi/rhi.h:70-235, 315-380`
 - Modify: `D:/Games/vcs-agent/src/rhi/d3d11/rhi_d3d11.cpp:592-646, 674-699`
 
-- [ ] **Step 1: Extend `src/rhi/rhi.h`**
+- [x] **Step 1: Extend `src/rhi/rhi.h`**
 
 Replace `enum class BufferUsage : uint8_t { Vertex, Index, Constant };` and extend `BufferDesc`, `TextureUsage`, `VertexAttribute`, `BlendState`, `PipelineDesc`, and `Device`:
 
@@ -389,7 +389,7 @@ Add virtual defaults inside `class Device`:
         virtual void drawIndexedIndirectCount(Buffer &, uint64_t, Buffer &, uint64_t, uint32_t, uint32_t) {}
 ```
 
-- [ ] **Step 2: Update `D:/Games/vcs-agent/src/rhi/d3d11/rhi_d3d11.cpp`**
+- [x] **Step 2: Update `D:/Games/vcs-agent/src/rhi/d3d11/rhi_d3d11.cpp`**
 
 At `createBuffer` (`592-605`), reject `Storage | Indirect` and check `hasUsage(...)`:
 ```cpp
@@ -407,7 +407,7 @@ At `createBuffer` (`592-605`), reject `Storage | Indirect` and check `hasUsage(.
 ```
 At `createPipeline` (`674`), add `bd.AlphaToCoverageEnable = desc.blend.alphaToCoverage ? TRUE : FALSE;`.
 
-- [ ] **Step 3: Compile check**
+- [x] **Step 3: Compile check**
 
 Run: `python D:/Games/vcs-agent/tools/build.py --opt lto`
 Expected: Clean compile across all RHI backends.
