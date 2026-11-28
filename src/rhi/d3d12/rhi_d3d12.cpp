@@ -357,6 +357,8 @@ namespace rhi
                 D3D12_GPU_VIRTUAL_ADDRESS va = 0;
                 UINT64 size = 0;
                 std::map<UINT64, UINT64> free; // offset -> bytes
+                D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+                uint64_t stateSerial = 0;
             };
             std::vector<std::unique_ptr<Page>> pages;
             std::mutex mutex;
@@ -1442,16 +1444,6 @@ namespace rhi
                 size = std::min(size, b.desc().size);
                 if (!data || !size)
                     return;
-                auto markBoundDirty = [&] {
-                    if (&b == m_vbSlots[0].buffer || &b == m_vbSlots[1].buffer || &b == m_indexBuffer)
-                        m_buffersDirty = true;
-                    for (uint32_t i = 0; i < kUniformSlots; ++i)
-                        if (m_uniforms[i] == &b)
-                            m_uniformDirtyMask |= static_cast<uint8_t>(1u << i);
-                    for (uint32_t i = 0; i < kStorageSlots; ++i)
-                        if (m_gfxStorage[i].buf == &b)
-                            m_gfxStorageDirty = true;
-                };
                 if (b.desc().dynamic)
                 {
                     static const bool fullCb = std::getenv("PS2X_RHI_FULL_COPY") && *std::getenv("PS2X_RHI_FULL_COPY") == '1';
@@ -1469,7 +1461,7 @@ namespace rhi
                         b.used = n;
                         b.sliceVa = s.va;
                         b.sliceFrame = m_frameSerial;
-                        markBoundDirty();
+                        markBufferDirty(b);
                         return;
                     }
                     // WRITE_DISCARD: the rest of the buffer is undefined in D3D; ours keeps the old bytes. A vertex / index
@@ -1478,7 +1470,7 @@ namespace rhi
                     std::memcpy(b.shadow.data(), data, size);
                     b.used = isConst ? (fullCb ? b.shadow.size() : cbBytes) : activeBytes;
                     b.sliceFrame = 0; // a new slice at the next use
-                    markBoundDirty();
+                    markBufferDirty(b);
                     return;
                 }
                 // a static buffer updated (the renderer never does; its meshes are made once): a new resource with these
@@ -1487,7 +1479,94 @@ namespace rhi
                 std::memcpy(whole.data(), data, size);
                 b.freeRange();
                 makeStatic(b, whole.data(), whole.size());
-                markBoundDirty();
+                markBufferDirty(b);
+            }
+
+            void updateBufferRegion(Buffer &buffer, size_t offset, const void *data, size_t size) override
+            {
+                if (!m_recording || !data || !size)
+                    return;
+                auto &b = static_cast<DxBuffer &>(buffer);
+                if (b.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] d3d12 updateBufferRegion requires non-dynamic buffer '%s'\n",
+                                 b.desc().name ? b.desc().name : "?");
+                    return;
+                }
+                if (offset > b.desc().size || size > b.desc().size - offset)
+                {
+                    std::fprintf(stderr, "[rhi] d3d12 updateBufferRegion out of range '%s' (off=%zu size=%zu cap=%zu)\n",
+                                 b.desc().name ? b.desc().name : "?", offset, size, b.desc().size);
+                    return;
+                }
+                if (m_inPass)
+                    endPassInternal();
+                UINT64 baseOff = 0;
+                ID3D12Resource *dstRes = bufferResource(b, baseOff);
+                if (!dstRes)
+                    return;
+                transitionBuffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
+                flushBarriers();
+                stageUploadToBuffer(m_cmd.Get(), dstRes, baseOff + offset, data, size, size);
+                markBufferDirty(b);
+            }
+
+            void copyBuffer(Buffer &dst, size_t dstOffset, Buffer &src, size_t srcOffset, size_t size) override
+            {
+                if (!m_recording || !size)
+                    return;
+                auto &d = static_cast<DxBuffer &>(dst);
+                auto &s = static_cast<DxBuffer &>(src);
+                if (d.desc().dynamic || s.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] d3d12 copyBuffer requires non-dynamic buffers\n");
+                    return;
+                }
+                if (dstOffset > d.desc().size || size > d.desc().size - dstOffset ||
+                    srcOffset > s.desc().size || size > s.desc().size - srcOffset)
+                {
+                    std::fprintf(stderr, "[rhi] d3d12 copyBuffer out of range (dst=%zu+%zu/%zu src=%zu+%zu/%zu)\n",
+                                 dstOffset, size, d.desc().size, srcOffset, size, s.desc().size);
+                    return;
+                }
+                if (m_inPass)
+                    endPassInternal();
+                UINT64 dstBase = 0, srcBase = 0;
+                ID3D12Resource *dstRes = bufferResource(d, dstBase);
+                ID3D12Resource *srcRes = bufferResource(s, srcBase);
+                if (!dstRes || !srcRes)
+                    return;
+                if (dstRes == srcRes)
+                {
+                    // Same underlying ID3D12Resource (self-copy or shared BufferPages page): stage through a temp GPU buffer
+                    // because D3D12 cannot transition one resource to both COPY_SOURCE and COPY_DEST simultaneously.
+                    ComPtr<ID3D12Resource> tmp;
+                    const D3D12_HEAP_PROPERTIES heap = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+                    const D3D12_RESOURCE_DESC bd = bufferDesc(alignUp(size, 4u));
+                    if (FAILED(m_core->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd,
+                                                                       D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                                       IID_PPV_ARGS(&tmp))))
+                    {
+                        std::fprintf(stderr, "[rhi] d3d12 copyBuffer temp resource (%zu bytes) failed\n", size);
+                        return;
+                    }
+                    transitionBufferRead(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    flushBarriers();
+                    m_cmd->CopyBufferRegion(tmp.Get(), 0, srcRes, srcBase + srcOffset, size);
+                    barrier(tmp.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    transitionBuffer(d, D3D12_RESOURCE_STATE_COPY_DEST);
+                    flushBarriers();
+                    m_cmd->CopyBufferRegion(dstRes, dstBase + dstOffset, tmp.Get(), 0, size);
+                    m_core->defer([tmp]() mutable { tmp.Reset(); });
+                }
+                else
+                {
+                    transitionBufferRead(s, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    transitionBuffer(d, D3D12_RESOURCE_STATE_COPY_DEST);
+                    flushBarriers();
+                    m_cmd->CopyBufferRegion(dstRes, dstBase + dstOffset, srcRes, srcBase + srcOffset, size);
+                }
+                markBufferDirty(d);
             }
 
             std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) override
@@ -1756,9 +1835,15 @@ namespace rhi
 
             void drawIndexed(uint32_t indexCount, uint32_t firstIndex, int32_t baseVertex) override
             {
-                if (indexCount && prepareDraw(true))
+                drawIndexedInstanced(indexCount, 1u, firstIndex, baseVertex, 0u);
+            }
+
+            void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex,
+                                      uint32_t firstInstance) override
+            {
+                if (m_recording && indexCount && instanceCount && prepareDraw(true))
                 {
-                    m_cmd->DrawIndexedInstanced(indexCount, 1, firstIndex, baseVertex, 0);
+                    m_cmd->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
                     ++g_stats.draws;
                 }
             }
@@ -1924,6 +2009,9 @@ namespace rhi
                         markBindlessDirty(t);
                     }
                 }
+                for (uint32_t i = 0; i < kUniformSlots; ++i)
+                    if (DxBuffer *cb = m_computeUniforms[i]; cb && !cb->desc().dynamic)
+                        transitionBufferRead(*cb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
                 flushBarriers();
 
                 ID3D12Device *device = m_core->device.Get();
@@ -2071,6 +2159,19 @@ namespace rhi
                     }
                     c->freeBindlessSlot(slot);
                 });
+            }
+
+            void setBindlessSampler(uint32_t slot, Sampler *sampler) override
+            {
+                if (!m_caps.bindlessTextures || !m_samplerHeap || slot >= kBindlessSamplers)
+                    return;
+                DxSampler *s = sampler ? static_cast<DxSampler *>(sampler)
+                                       : static_cast<DxSampler *>(slot == 1u ? m_linearSampler.get() : m_defaultSampler.get());
+                if (!s || !s->handle.ptr)
+                    return;
+                const D3D12_CPU_DESCRIPTOR_HANDLE dst{m_samplerHeap->GetCPUDescriptorHandleForHeapStart().ptr +
+                                                      SIZE_T(kBindlessSamplerBase + slot) * m_samplerIncrement};
+                m_core->device->CopyDescriptorsSimple(1, dst, s->handle, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             }
 
             void pushMarker(const char *name) override
@@ -2555,12 +2656,12 @@ namespace rhi
                     b.bytes = bytes;
                     ++g_stats.buffers;
 
-                    const Slice s = ringAlloc(bytes, 16);
                     const size_t n = data ? std::min<size_t>(size, bytes) : 0;
-                    if (n)
-                        std::memcpy(s.data, data, n);
-                    std::memset(s.data + n, 0, bytes - n);
-                    initCmd()->CopyBufferRegion(b.ownedResource.Get(), 0, s.buffer, s.offset, bytes);
+                    if (!stageUploadToBuffer(initCmd(), b.ownedResource.Get(), 0, data, n, bytes))
+                    {
+                        b.freeRange();
+                        return false;
+                    }
 
                     b.srv = m_core->srvs.alloc();
                     if (!writeBufferStorageView(b.srv, b, true, 0, bytes))
@@ -2596,13 +2697,8 @@ namespace rhi
                 // the data (zeros after it: a range may have held another buffer) in the set-up commands. The page is
                 // promoted from COMMON to COPY_DEST there and decays back after that submit; the draws promote it to
                 // their read states
-                const Slice s = ringAlloc(bytes, 16);
                 const size_t n = data ? std::min<size_t>(size, bytes) : 0;
-                if (n)
-                    std::memcpy(s.data, data, n);
-                std::memset(s.data + n, 0, bytes - n);
-                initCmd()->CopyBufferRegion(page->buffer.Get(), offset, s.buffer, s.offset, bytes);
-                return true;
+                return stageUploadToBuffer(initCmd(), page->buffer.Get(), offset, data, n, bytes);
             }
 
             // ---- frames and command lists -------------------------------------------------------------------------
@@ -2948,28 +3044,131 @@ namespace rhi
                 }
             }
 
+            static ID3D12Resource *bufferResource(const DxBuffer &b, UINT64 &baseOffset)
+            {
+                if (b.ownedResource)
+                {
+                    baseOffset = 0;
+                    return b.ownedResource.Get();
+                }
+                if (b.page)
+                {
+                    baseOffset = b.offset;
+                    return b.page->buffer.Get();
+                }
+                baseOffset = 0;
+                return nullptr;
+            }
+
+            static ID3D12Resource *bufferStateRef(DxBuffer &b, D3D12_RESOURCE_STATES *&state, uint64_t *&serial)
+            {
+                if (b.ownedResource)
+                {
+                    state = &b.ownedState;
+                    serial = &b.ownedStateSerial;
+                    return b.ownedResource.Get();
+                }
+                if (b.page)
+                {
+                    state = &b.page->state;
+                    serial = &b.page->stateSerial;
+                    return b.page->buffer.Get();
+                }
+                state = nullptr;
+                serial = nullptr;
+                return nullptr;
+            }
+
+            void markBufferDirty(const DxBuffer &b)
+            {
+                if (&b == m_vbSlots[0].buffer || &b == m_vbSlots[1].buffer || &b == m_indexBuffer)
+                    m_buffersDirty = true;
+                for (uint32_t i = 0; i < kUniformSlots; ++i)
+                    if (m_uniforms[i] == &b)
+                        m_uniformDirtyMask |= static_cast<uint8_t>(1u << i);
+                for (uint32_t i = 0; i < kStorageSlots; ++i)
+                    if (m_gfxStorage[i].buf == &b)
+                        m_gfxStorageDirty = true;
+            }
+
+            bool stageUploadToBuffer(ID3D12GraphicsCommandList *cmd, ID3D12Resource *dst, UINT64 dstOff, const void *data,
+                                     size_t copyBytes, size_t fillBytes)
+            {
+                if (!fillBytes)
+                    return true;
+                constexpr UINT64 kMaxRingUpload = kRingChunk / 2;
+                if (copyBytes == 0 && fillBytes > kMaxRingUpload && m_zeroBuffer)
+                {
+                    for (UINT64 done = 0; done < fillBytes;)
+                    {
+                        const UINT64 chunk = std::min<UINT64>(65536ull, fillBytes - done);
+                        cmd->CopyBufferRegion(dst, dstOff + done, m_zeroBuffer.Get(), 0, chunk);
+                        done += chunk;
+                    }
+                    return true;
+                }
+                if (fillBytes <= kMaxRingUpload)
+                {
+                    const Slice s = ringAlloc(fillBytes, 16);
+                    if (copyBytes)
+                        std::memcpy(s.data, data, copyBytes);
+                    if (fillBytes > copyBytes)
+                        std::memset(s.data + copyBytes, 0, fillBytes - copyBytes);
+                    cmd->CopyBufferRegion(dst, dstOff, s.buffer, s.offset, fillBytes);
+                    return true;
+                }
+                ComPtr<ID3D12Resource> tmp;
+                const D3D12_HEAP_PROPERTIES upload = heapProps(D3D12_HEAP_TYPE_UPLOAD);
+                const D3D12_RESOURCE_DESC bd = bufferDesc(alignUp(fillBytes, 256u));
+                if (FAILED(m_core->device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd,
+                                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                                   IID_PPV_ARGS(&tmp))))
+                {
+                    std::fprintf(stderr, "[rhi] d3d12 staging upload (%zu bytes) failed\n", fillBytes);
+                    return false;
+                }
+                void *mapped = nullptr;
+                if (FAILED(tmp->Map(0, nullptr, &mapped)))
+                {
+                    std::fprintf(stderr, "[rhi] d3d12 staging map (%zu bytes) failed\n", fillBytes);
+                    return false;
+                }
+                uint8_t *dstPtr = static_cast<uint8_t *>(mapped);
+                if (copyBytes)
+                    std::memcpy(dstPtr, data, copyBytes);
+                if (fillBytes > copyBytes)
+                    std::memset(dstPtr + copyBytes, 0, fillBytes - copyBytes);
+                tmp->Unmap(0, nullptr);
+                cmd->CopyBufferRegion(dst, dstOff, tmp.Get(), 0, fillBytes);
+                m_core->defer([tmp]() mutable { tmp.Reset(); });
+                return true;
+            }
+
             void transitionBuffer(DxBuffer &b, D3D12_RESOURCE_STATES to)
             {
-                if (!b.ownedResource)
+                D3D12_RESOURCE_STATES *statePtr = nullptr;
+                uint64_t *serialPtr = nullptr;
+                ID3D12Resource *res = bufferStateRef(b, statePtr, serialPtr);
+                if (!res)
                     return;
-                const D3D12_RESOURCE_STATES cur =
-                    (b.ownedStateSerial == m_submitSerial) ? b.ownedState : D3D12_RESOURCE_STATE_COMMON;
+                const D3D12_RESOURCE_STATES cur = (*serialPtr == m_submitSerial) ? *statePtr : D3D12_RESOURCE_STATE_COMMON;
                 if (cur != to)
-                    barrier(b.ownedResource.Get(), cur, to);
-                b.ownedState = to;
-                b.ownedStateSerial = m_submitSerial;
+                    barrier(res, cur, to);
+                *statePtr = to;
+                *serialPtr = m_submitSerial;
             }
 
             void transitionBufferRead(DxBuffer &b, D3D12_RESOURCE_STATES readBit)
             {
-                if (!b.ownedResource)
+                D3D12_RESOURCE_STATES *statePtr = nullptr;
+                uint64_t *serialPtr = nullptr;
+                if (!bufferStateRef(b, statePtr, serialPtr))
                     return;
                 constexpr D3D12_RESOURCE_STATES kAllRead =
                     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_SOURCE;
-                const D3D12_RESOURCE_STATES cur =
-                    (b.ownedStateSerial == m_submitSerial) ? b.ownedState : D3D12_RESOURCE_STATE_COMMON;
+                const D3D12_RESOURCE_STATES cur = (*serialPtr == m_submitSerial) ? *statePtr : D3D12_RESOURCE_STATE_COMMON;
                 if (cur != D3D12_RESOURCE_STATE_COMMON && (cur & ~kAllRead) == 0)
                 {
                     if ((cur & readBit) == readBit)
@@ -3433,10 +3632,13 @@ namespace rhi
                         transitionBufferRead(*b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     }
                 for (uint32_t s = 0; s < 2u; ++s)
-                    if (DxBuffer *vb = m_vbSlots[s].buffer; vb && vb->ownedResource)
+                    if (DxBuffer *vb = m_vbSlots[s].buffer; vb && !vb->desc().dynamic)
                         transitionBufferRead(*vb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-                if (indexed && m_indexBuffer->ownedResource)
+                if (indexed && !m_indexBuffer->desc().dynamic)
                     transitionBufferRead(*m_indexBuffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+                for (uint32_t i = 0; i < kUniformSlots; ++i)
+                    if (DxBuffer *cb = m_uniforms[i]; cb && !cb->desc().dynamic)
+                        transitionBufferRead(*cb, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
                 flushBarriers();
                 if (m_gfxStorageDirty || !m_emittedGfxStorage.ptr)
                 {

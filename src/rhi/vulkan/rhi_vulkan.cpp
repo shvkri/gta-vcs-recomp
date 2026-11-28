@@ -1013,7 +1013,7 @@ namespace rhi
                 }
                 const size_t minBytes = std::max<size_t>(desc.size, std::max<size_t>(desc.elementStride, 4u));
                 b->bytes = (minBytes + 3u) & ~size_t(3);
-                VkBufferUsageFlags bufUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                VkBufferUsageFlags bufUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
                 if (hasUsage(desc.usage, BufferUsage::Vertex))
                     bufUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
                 if (hasUsage(desc.usage, BufferUsage::Index))
@@ -1039,14 +1039,7 @@ namespace rhi
                 VkCommandBuffer cmd = initCmd();
                 const size_t copyBytes = data ? std::min<size_t>(desc.size, bi.size) : 0;
                 if (copyBytes > 0)
-                {
-                    const Slice s = ringAlloc(bi.size);
-                    std::memcpy(s.data, data, copyBytes);
-                    if (bi.size > copyBytes)
-                        std::memset(s.data + copyBytes, 0, bi.size - copyBytes);
-                    const VkBufferCopy copy{s.offset, 0, bi.size};
-                    vkCmdCopyBuffer(cmd, s.buffer, b->buffer, 1, &copy);
-                }
+                    uploadToBuffer(cmd, *b, 0, data, copyBytes, bi.size);
                 else
                     vkCmdFillBuffer(cmd, b->buffer, 0, VK_WHOLE_SIZE, 0);
                 memoryBarrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
@@ -1059,22 +1052,6 @@ namespace rhi
                 size = std::min(size, b.desc().size);
                 if (!data || !size)
                     return;
-                auto markBoundDirty = [&] {
-                    if (&b == m_vbSlots[0].buffer || &b == m_vbSlots[1].buffer || &b == m_indexBuffer)
-                        m_buffersDirty = true;
-                    for (uint32_t i = 0; i < kUniformSlots; ++i)
-                        if (m_uniforms[i] == &b)
-                        {
-                            m_uniformDirtyMask |= static_cast<uint8_t>(1u << i);
-                            m_descriptorsDirty = true;
-                        }
-                    for (uint32_t i = 0; i < kStorageSlots; ++i)
-                        if (m_gfxStorage[i].buf == &b)
-                        {
-                            m_gfxStorageDirty = true;
-                            m_descriptorsDirty = true;
-                        }
-                };
                 if (b.desc().dynamic)
                 {
                     const bool isConst = hasUsage(b.desc().usage, BufferUsage::Constant);
@@ -1091,7 +1068,7 @@ namespace rhi
                         b.sliceBuffer = s.buffer;
                         b.sliceOffset = s.offset;
                         b.sliceFrame = m_frameSerial;
-                        markBoundDirty();
+                        markBufferDirty(b);
                         return;
                     }
                     // WRITE_DISCARD: the rest of the buffer is undefined in D3D; ours keeps the old bytes. A vertex / index
@@ -1101,7 +1078,7 @@ namespace rhi
                     std::memcpy(b.shadow.data(), data, size);
                     b.used = isConst ? (fullCopy() ? b.shadow.size() : cbBytes) : (fullCopy() ? b.shadow.size() : activeBytes);
                     b.sliceFrame = 0; // a new slice at the next use
-                    markBoundDirty();
+                    markBufferDirty(b);
                     return;
                 }
                 if (!m_recording)
@@ -1112,6 +1089,97 @@ namespace rhi
                               VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
                 copyToBuffer(m_cmd, b, data, size);
                 memoryBarrier(m_cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
+            }
+
+            void updateBufferRegion(Buffer &buffer, size_t offset, const void *data, size_t size) override
+            {
+                if (!m_recording || !data || !size)
+                    return;
+                auto &b = static_cast<VkBuf &>(buffer);
+                if (b.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] vulkan updateBufferRegion requires non-dynamic buffer '%s'\n",
+                                 b.desc().name ? b.desc().name : "?");
+                    return;
+                }
+                if (offset > b.desc().size || size > b.desc().size - offset)
+                {
+                    std::fprintf(stderr, "[rhi] vulkan updateBufferRegion out of range '%s' (off=%zu size=%zu cap=%zu)\n",
+                                 b.desc().name ? b.desc().name : "?", offset, size, b.desc().size);
+                    return;
+                }
+                if (!b.buffer)
+                    return;
+                if (m_inPass)
+                    endPassInternal();
+                else
+                    outsideRendering();
+                memoryBarrier(m_cmd, kBufferReaders | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                uploadToBuffer(m_cmd, b, offset, data, size, size);
+                memoryBarrier(m_cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
+                markBufferDirty(b);
+            }
+
+            void copyBuffer(Buffer &dst, size_t dstOffset, Buffer &src, size_t srcOffset, size_t size) override
+            {
+                if (!m_recording || !size)
+                    return;
+                auto &d = static_cast<VkBuf &>(dst);
+                auto &s = static_cast<VkBuf &>(src);
+                if (d.desc().dynamic || s.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] vulkan copyBuffer requires non-dynamic buffers\n");
+                    return;
+                }
+                if (dstOffset > d.desc().size || size > d.desc().size - dstOffset ||
+                    srcOffset > s.desc().size || size > s.desc().size - srcOffset)
+                {
+                    std::fprintf(stderr, "[rhi] vulkan copyBuffer out of range (dst=%zu+%zu/%zu src=%zu+%zu/%zu)\n",
+                                 dstOffset, size, d.desc().size, srcOffset, size, s.desc().size);
+                    return;
+                }
+                if (!d.buffer || !s.buffer)
+                    return;
+                if (m_inPass)
+                    endPassInternal();
+                else
+                    outsideRendering();
+                memoryBarrier(m_cmd, kBufferReaders | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                if (d.buffer == s.buffer && !(srcOffset + size <= dstOffset || dstOffset + size <= srcOffset))
+                {
+                    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                    bi.size = size;
+                    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                    VmaAllocationCreateInfo ai{};
+                    ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+                    VkBuffer tmp = VK_NULL_HANDLE;
+                    VmaAllocation tmpAlloc = VK_NULL_HANDLE;
+                    if (vmaCreateBuffer(m_core->allocator, &bi, &ai, &tmp, &tmpAlloc, nullptr) != VK_SUCCESS)
+                    {
+                        std::fprintf(stderr, "[rhi] vulkan copyBuffer temp buffer (%zu bytes) failed\n", size);
+                        return;
+                    }
+                    const VkBufferCopy toTmp{srcOffset, 0, size};
+                    vkCmdCopyBuffer(m_cmd, s.buffer, tmp, 1, &toTmp);
+                    memoryBarrier(m_cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                  VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    const VkBufferCopy fromTmp{0, dstOffset, size};
+                    vkCmdCopyBuffer(m_cmd, tmp, d.buffer, 1, &fromTmp);
+                    Core *c = m_core.get();
+                    c->defer([c, tmp, tmpAlloc] { vmaDestroyBuffer(c->allocator, tmp, tmpAlloc); });
+                }
+                else
+                {
+                    const VkBufferCopy region{srcOffset, dstOffset, size};
+                    vkCmdCopyBuffer(m_cmd, s.buffer, d.buffer, 1, &region);
+                }
+                memoryBarrier(m_cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kBufferReaders, kBufferReads);
+                markBufferDirty(d);
             }
 
             std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) override
@@ -1389,9 +1457,15 @@ namespace rhi
 
             void drawIndexed(uint32_t indexCount, uint32_t firstIndex, int32_t baseVertex) override
             {
-                if (!indexCount || !prepareDraw(true))
+                drawIndexedInstanced(indexCount, 1u, firstIndex, baseVertex, 0u);
+            }
+
+            void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex,
+                                      uint32_t firstInstance) override
+            {
+                if (!m_recording || !indexCount || !instanceCount || !prepareDraw(true))
                     return;
-                vkCmdDrawIndexed(m_cmd, indexCount, 1, firstIndex, baseVertex, 0);
+                vkCmdDrawIndexed(m_cmd, indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
                 ++m_stats.draws;
             }
 
@@ -1758,6 +1832,25 @@ namespace rhi
                     }
                     m_bindlessFree.push_back(slot);
                 });
+            }
+
+            void setBindlessSampler(uint32_t slot, Sampler *sampler) override
+            {
+                if (!m_caps.bindlessTextures || !m_bindlessSet || slot >= kBindlessSamplers)
+                    return;
+                VkSamp *s = sampler ? static_cast<VkSamp *>(sampler)
+                                    : (slot == 1u ? m_linearSampler.get() : m_defaultSampler.get());
+                if (!s || !s->sampler)
+                    return;
+                VkDescriptorImageInfo ii{s->sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = m_bindlessSet;
+                w.dstBinding = kSamplerBinding;
+                w.dstArrayElement = slot;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                w.pImageInfo = &ii;
+                vkUpdateDescriptorSets(m_core->device, 1, &w, 0, nullptr);
             }
 
             void pushMarker(const char *name) override
@@ -2394,7 +2487,7 @@ namespace rhi
                         {kTextureBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindless,
                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                         {kSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, kBindlessSamplers,
-                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
                     };
                     const VkDescriptorBindingFlags bFlags[2] = {
                         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
@@ -3748,12 +3841,73 @@ namespace rhi
                 vkCmdCopyBufferToImage(cmd, s.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
             }
 
+            void markBufferDirty(const VkBuf &b)
+            {
+                if (&b == m_vbSlots[0].buffer || &b == m_vbSlots[1].buffer || &b == m_indexBuffer)
+                    m_buffersDirty = true;
+                for (uint32_t i = 0; i < kUniformSlots; ++i)
+                    if (m_uniforms[i] == &b)
+                    {
+                        m_uniformDirtyMask |= static_cast<uint8_t>(1u << i);
+                        m_descriptorsDirty = true;
+                    }
+                for (uint32_t i = 0; i < kStorageSlots; ++i)
+                    if (m_gfxStorage[i].buf == &b)
+                    {
+                        m_gfxStorageDirty = true;
+                        m_descriptorsDirty = true;
+                    }
+            }
+
+            void uploadToBuffer(VkCommandBuffer cmd, VkBuf &b, size_t dstOffset, const void *data, size_t copyBytes,
+                                size_t totalBytes)
+            {
+                if (!totalBytes)
+                    return;
+                constexpr VkDeviceSize kMaxRingUpload = kRingChunk / 2;
+                if (totalBytes <= kMaxRingUpload)
+                {
+                    const Slice s = ringAlloc(totalBytes);
+                    if (copyBytes)
+                        std::memcpy(s.data, data, copyBytes);
+                    if (totalBytes > copyBytes)
+                        std::memset(s.data + copyBytes, 0, totalBytes - copyBytes);
+                    const VkBufferCopy copy{s.offset, dstOffset, totalBytes};
+                    vkCmdCopyBuffer(cmd, s.buffer, b.buffer, 1, &copy);
+                    return;
+                }
+                VkBufferCreateInfo sbi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                sbi.size = totalBytes;
+                sbi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                VmaAllocationCreateInfo sai{};
+                sai.usage = VMA_MEMORY_USAGE_AUTO;
+                sai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+                sai.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                VkBuffer staging = VK_NULL_HANDLE;
+                VmaAllocation alloc = VK_NULL_HANDLE;
+                VmaAllocationInfo info{};
+                if (vmaCreateBuffer(m_core->allocator, &sbi, &sai, &staging, &alloc, &info) != VK_SUCCESS || !info.pMappedData)
+                {
+                    std::fprintf(stderr, "[rhi] vulkan staging upload (%zu bytes) failed\n", totalBytes);
+                    if (staging)
+                        vmaDestroyBuffer(m_core->allocator, staging, alloc);
+                    return;
+                }
+                uint8_t *dstPtr = static_cast<uint8_t *>(info.pMappedData);
+                if (copyBytes)
+                    std::memcpy(dstPtr, data, copyBytes);
+                if (totalBytes > copyBytes)
+                    std::memset(dstPtr + copyBytes, 0, totalBytes - copyBytes);
+                const VkBufferCopy copy{0, dstOffset, totalBytes};
+                vkCmdCopyBuffer(cmd, staging, b.buffer, 1, &copy);
+                m_stats.uploaded += totalBytes;
+                Core *c = m_core.get();
+                c->defer([c, staging, alloc] { vmaDestroyBuffer(c->allocator, staging, alloc); });
+            }
+
             void copyToBuffer(VkCommandBuffer cmd, VkBuf &b, const void *data, size_t size)
             {
-                const Slice s = ringAlloc(size);
-                std::memcpy(s.data, data, size);
-                const VkBufferCopy copy{s.offset, 0, size};
-                vkCmdCopyBuffer(cmd, s.buffer, b.buffer, 1, &copy);
+                uploadToBuffer(cmd, b, 0, data, size, size);
             }
 
             // Levels 1.. from level 0 by linear blits; the image enters and leaves in TRANSFER_DST (every level).

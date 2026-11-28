@@ -653,6 +653,63 @@ namespace rhi
                 m_context->Unmap(b.buffer.Get(), 0);
             }
 
+            void updateBufferRegion(Buffer &buffer, size_t offset, const void *data, size_t size) override
+            {
+                auto &b = static_cast<D3DBuffer &>(buffer);
+                if (b.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion requires non-dynamic buffer '%s'\n",
+                                 b.desc().name ? b.desc().name : "?");
+                    return;
+                }
+                if (!data || !size || offset > b.desc().size || size > b.desc().size - offset)
+                    return;
+                endPass();
+                if (hasUsage(b.desc().usage, BufferUsage::Constant))
+                {
+                    if (offset == 0 && size == b.desc().size)
+                        m_context->UpdateSubresource(b.buffer.Get(), 0, nullptr, data, 0, 0);
+                    else
+                        std::fprintf(stderr, "[rhi] d3d11 updateBufferRegion does not support partial Constant update '%s'\n",
+                                     b.desc().name ? b.desc().name : "?");
+                    return;
+                }
+                const D3D11_BOX box{static_cast<UINT>(offset), 0, 0, static_cast<UINT>(offset + size), 1, 1};
+                m_context->UpdateSubresource(b.buffer.Get(), 0, &box, data, 0, 0);
+            }
+
+            void copyBuffer(Buffer &dst, size_t dstOffset, Buffer &src, size_t srcOffset, size_t size) override
+            {
+                auto &d = static_cast<D3DBuffer &>(dst);
+                auto &s = static_cast<D3DBuffer &>(src);
+                if (d.desc().dynamic || s.desc().dynamic)
+                {
+                    std::fprintf(stderr, "[rhi] d3d11 copyBuffer requires non-dynamic buffers\n");
+                    return;
+                }
+                if (!size || dstOffset > d.desc().size || size > d.desc().size - dstOffset ||
+                    srcOffset > s.desc().size || size > s.desc().size - srcOffset)
+                    return;
+                endPass();
+                const D3D11_BOX box{static_cast<UINT>(srcOffset), 0, 0, static_cast<UINT>(srcOffset + size), 1, 1};
+                if (&d == &s && !(srcOffset + size <= dstOffset || dstOffset + size <= srcOffset))
+                {
+                    D3D11_BUFFER_DESC bd{};
+                    s.buffer->GetDesc(&bd);
+                    bd.ByteWidth = static_cast<UINT>(size);
+                    bd.Usage = D3D11_USAGE_DEFAULT;
+                    bd.CPUAccessFlags = 0;
+                    ComPtr<ID3D11Buffer> tmp;
+                    if (FAILED(m_device->CreateBuffer(&bd, nullptr, &tmp)))
+                        return;
+                    m_context->CopySubresourceRegion(tmp.Get(), 0, 0, 0, 0, s.buffer.Get(), 0, &box);
+                    const D3D11_BOX tmpBox{0, 0, 0, static_cast<UINT>(size), 1, 1};
+                    m_context->CopySubresourceRegion(d.buffer.Get(), 0, static_cast<UINT>(dstOffset), 0, 0, tmp.Get(), 0, &tmpBox);
+                    return;
+                }
+                m_context->CopySubresourceRegion(d.buffer.Get(), 0, static_cast<UINT>(dstOffset), 0, 0, s.buffer.Get(), 0, &box);
+            }
+
             std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) override
             {
                 auto s = std::make_unique<D3DSampler>();
@@ -907,6 +964,20 @@ namespace rhi
             void drawIndexed(uint32_t indexCount, uint32_t firstIndex, int32_t baseVertex) override
             {
                 m_context->DrawIndexed(indexCount, firstIndex, baseVertex);
+            }
+
+            void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex,
+                                      uint32_t firstInstance) override
+            {
+                if (!m_pipeline || !indexCount || !instanceCount)
+                    return;
+                m_context->DrawIndexedInstanced(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+            }
+
+            void setBindlessSampler(uint32_t slot, Sampler *sampler) override
+            {
+                (void)slot;
+                (void)sampler;
             }
 
             void pushMarker(const char *name) override

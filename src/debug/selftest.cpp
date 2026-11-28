@@ -242,6 +242,8 @@ namespace vcs
             return (cmpFail ? 1 : 0) + (sphFail ? 1 : 0);
         }
 
+        int checkGpuM2Rhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
+
         // Headless GPU smoke test for compute -> storage texture & UAV barrier -> indirect indexed draw with bindless sampling.
         int checkGpuComputeIndirect()
         {
@@ -397,9 +399,165 @@ namespace vcs
                                  rhi::backendName(bk), stage, px[off + 0], px[off + 1], px[off + 2], px[off + 3], slot);
                 dev->unregisterBindlessTexture(slot);
                 dev->unregisterBindlessTexture(slot);
-                fails += ok ? 0 : 1;
+                if (ok)
+                    fails += checkGpuM2Rhi(*dev, bk, *gp);
+                else
+                    ++fails;
             }
             return fails;
+        }
+
+        // Milestone 2 RHI checks: updateBufferRegion (preserving surrounding bytes + >4MiB staging), copyBuffer
+        // (Storage|Vertex, Storage|Index, same-resource BufferPages + overlapping), drawIndexedInstanced(firstInstance),
+        // and Set 1 setBindlessSampler (repeat vs reset-to-clamp).
+        int checkGpuM2Rhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp)
+        {
+            struct V
+            {
+                float x, y, u, v;
+            };
+            struct Meta
+            {
+                float r, g, b, a;
+                uint32_t texIndex, pad0, pad1, pad2;
+            };
+            static_assert(sizeof(V) == 16u && sizeof(Meta) == 32u);
+
+            const V quad[4] = {{-1, -1, 0, 1}, {1, -1, 1, 1}, {1, 1, 1, 0}, {-1, 1, 0, 0}};
+            const V uvQuad[4] = {{-1, -1, 1.125f, 0.75f}, {1, -1, 1.375f, 0.75f}, {1, 1, 1.375f, 0.25f}, {-1, 1, 1.125f, 0.25f}};
+            const uint16_t idx[6] = {0, 1, 2, 0, 2, 3};
+            const uint32_t chunkIds[4] = {0u, 1u, 2u, 3u};
+
+            const uint8_t whitePx[4] = {255u, 255u, 255u, 255u};
+            const uint8_t splitPx[16] = {
+                255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u,
+                255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u,
+            };
+            auto whiteTex = dev.createTexture({1, 1, rhi::Format::RGBA8, rhi::UsageSampled, "m2 white"}, whitePx, 4u);
+            auto splitTex = dev.createTexture({2, 2, rhi::Format::RGBA8, rhi::UsageSampled, "m2 split"}, splitPx, 8u);
+            auto repeatSamp = dev.createSampler({rhi::Filter::Nearest, rhi::Wrap::Repeat, rhi::Wrap::Repeat, 0u});
+            auto rt = dev.createTexture({64, 64, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "m2 rt"});
+
+            auto megaVb = dev.createBuffer({512, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "m2 megaVb"});
+            auto megaVb2 = dev.createBuffer({512, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "m2 megaVb2"});
+            auto megaIb = dev.createBuffer({256, rhi::BufferUsage::Index | rhi::BufferUsage::Storage, false, "m2 megaIb"});
+            auto megaIb2 = dev.createBuffer({256, rhi::BufferUsage::Index | rhi::BufferUsage::Storage, false, "m2 megaIb2"});
+            auto plainVb = dev.createBuffer({256, rhi::BufferUsage::Vertex, false, "m2 plainVb"});
+            auto plainVb2 = dev.createBuffer({256, rhi::BufferUsage::Vertex, false, "m2 plainVb2"});
+            auto uvVb = dev.createBuffer({sizeof(uvQuad), rhi::BufferUsage::Vertex, false, "m2 uvVb"}, uvQuad);
+            auto ids = dev.createBuffer({64, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "m2 ids", 4});
+            auto meta = dev.createBuffer({128, rhi::BufferUsage::Storage, false, "m2 meta", 32});
+            auto metaCopy = dev.createBuffer({128, rhi::BufferUsage::Storage, false, "m2 metaCopy", 32});
+            constexpr size_t kBigBufBytes = 9ull << 20;
+            constexpr size_t kBigChunkBytes = 5ull << 20; // > kRingChunk/2 (4 MiB) -> exercises temp staging upload
+            auto bigSrc = dev.createBuffer({kBigBufBytes, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "m2 bigSrc"});
+            auto bigDst = dev.createBuffer({kBigBufBytes, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "m2 bigDst"});
+
+            const uint32_t whiteSlot = dev.registerBindlessTexture(whiteTex.get());
+            const uint32_t splitSlot = dev.registerBindlessTexture(splitTex.get());
+            const bool created = whiteTex && splitTex && repeatSamp && rt && megaVb && megaVb2 && megaIb && megaIb2 &&
+                                 plainVb && plainVb2 && uvVb && ids && meta && metaCopy && bigSrc && bigDst &&
+                                 whiteSlot > 0u && splitSlot > 0u;
+            if (!created)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu m2 rhi (%s) stage=create\n", rhi::backendName(bk));
+                dev.unregisterBindlessTexture(whiteSlot);
+                dev.unregisterBindlessTexture(splitSlot);
+                return 1;
+            }
+
+            const Meta m0{0.25f, 0.50f, 0.75f, 1.0f, whiteSlot, 0u, 0u, 0u}; // ~(64, 128, 191, 255)
+            const Meta m1{1.00f, 0.25f, 0.50f, 1.0f, whiteSlot, 0u, 0u, 0u}; // ~(255, 64, 128, 255)
+            const Meta m2{0.50f, 0.75f, 0.25f, 1.0f, whiteSlot, 0u, 0u, 0u}; // ~(128, 191, 64, 255)
+            const Meta mTex{1.0f, 1.0f, 1.0f, 1.0f, splitSlot, 0u, 0u, 0u};
+
+            // Write m0 at [0..32), m2 at [64..96), mTex at [96..128), then m1 at [32..64): must preserve m0 and m2.
+            dev.updateBufferRegion(*meta, 0u, &m0, sizeof(m0));
+            dev.updateBufferRegion(*meta, 64u, &m2, sizeof(m2));
+            dev.updateBufferRegion(*meta, 96u, &mTex, sizeof(mTex));
+            dev.updateBufferRegion(*meta, 32u, &m1, sizeof(m1));
+            dev.copyBuffer(*metaCopy, 32u, *meta, 0u, 96u); // metaCopy[1]=m0, metaCopy[2]=m1, metaCopy[3]=m2
+
+            dev.updateBufferRegion(*ids, 0u, chunkIds, sizeof(chunkIds));
+            dev.updateBufferRegion(*megaVb, 128u, quad, sizeof(quad));
+            dev.copyBuffer(*megaVb2, 256u, *megaVb, 128u, sizeof(quad));
+            dev.updateBufferRegion(*megaIb, 32u, idx, sizeof(idx));
+            dev.copyBuffer(*megaIb2, 64u, *megaIb, 32u, sizeof(idx)); // firstIndex = 32
+
+            // BufferPages static Vertex buffers + same-resource overlapping self-copy check
+            dev.updateBufferRegion(*plainVb, 64u, quad, sizeof(quad));
+            dev.copyBuffer(*plainVb2, 128u, *plainVb, 64u, sizeof(quad));
+            dev.copyBuffer(*plainVb2, 0u, *plainVb2, 128u, sizeof(quad));
+            dev.copyBuffer(*plainVb2, 32u, *plainVb2, 0u, sizeof(quad)); // overlaps [0..64) -> [32..96)
+
+            // Large (> 4 MiB) upload + GPU copy check
+            {
+                std::vector<uint8_t> bigPayload(kBigChunkBytes, 0u);
+                std::memcpy(bigPayload.data() + kBigChunkBytes - sizeof(quad), quad, sizeof(quad));
+                dev.updateBufferRegion(*bigSrc, 1ull << 20, bigPayload.data(), bigPayload.size());
+                dev.copyBuffer(*bigDst, 3ull << 20, *bigSrc, 1ull << 20, kBigChunkBytes);
+            }
+
+            std::vector<uint8_t> px(64u * 64u * 4u, 0);
+            auto renderAndExpect = [&](const char *label, rhi::Buffer &vb, uint32_t vbOff, rhi::Buffer &storageMeta,
+                                       uint32_t firstInst, uint8_t er, uint8_t eg, uint8_t eb) -> bool {
+                rhi::PassDesc pass{};
+                pass.color = rt.get();
+                pass.clearColor = true;
+                pass.clearRgba[3] = 0.0f;
+                pass.name = label;
+                dev.beginPass(pass);
+                dev.setPipeline(gp);
+                dev.setVertexBufferSlot(0, &vb, vbOff, sizeof(V));
+                dev.setVertexBufferSlot(1, ids.get(), 0, 4);
+                dev.setIndexBuffer(*megaIb2, false);
+                dev.setGraphicsStorageBuffer(0, &storageMeta);
+                dev.drawIndexedInstanced(6u, 1u, 32u, 0, firstInst);
+                dev.endPass();
+                if (!dev.readTexture(*rt, 0, 0, 64, 64, px.data(), 64u * 4u))
+                {
+                    std::fprintf(stderr, "[selftest] FAIL gpu m2 rhi (%s) %s: readback failed\n", rhi::backendName(bk), label);
+                    return false;
+                }
+                const size_t off = (32u * 64u + 32u) * 4u;
+                const bool match = std::abs(int(px[off + 0]) - int(er)) <= 2 &&
+                                   std::abs(int(px[off + 1]) - int(eg)) <= 2 &&
+                                   std::abs(int(px[off + 2]) - int(eb)) <= 2 && px[off + 3] >= 253;
+                if (!match)
+                    std::fprintf(stderr,
+                                 "[selftest] FAIL gpu m2 rhi (%s) %s: rgba=(%u,%u,%u,%u) want=(%u,%u,%u,255)\n",
+                                 rhi::backendName(bk), label, px[off + 0], px[off + 1], px[off + 2], px[off + 3], er, eg, eb);
+                return match;
+            };
+
+            bool ok = true;
+            ok = renderAndExpect("preserve-before", *megaVb2, 256u, *meta, 0u, 64u, 128u, 191u) && ok;
+            ok = renderAndExpect("firstInstance-1", *megaVb2, 256u, *meta, 1u, 255u, 64u, 128u) && ok;
+            ok = renderAndExpect("preserve-after", *megaVb2, 256u, *meta, 2u, 128u, 191u, 64u) && ok;
+            ok = renderAndExpect("overlap-page-copy", *plainVb2, 32u, *metaCopy, 2u, 255u, 64u, 128u) && ok;
+            ok = renderAndExpect("big-staging-copy", *bigDst, static_cast<uint32_t>((8ull << 20) - sizeof(quad)), *metaCopy, 1u,
+                                 64u, 128u, 191u) &&
+                 ok;
+
+            // Default sampler slot 0 is Point+Clamp -> u in [1.125, 1.375] clamps to right column (green).
+            ok = renderAndExpect("sampler-default-clamp", *uvVb, 0u, *meta, 3u, 0u, 255u, 0u) && ok;
+            // After readTexture() GPU idle, configure repeat sampler on slots 0 and 2 -> wraps to left column (red).
+            dev.setBindlessSampler(0u, repeatSamp.get());
+            dev.setBindlessSampler(2u, repeatSamp.get());
+            dev.setBindlessSampler(16u, repeatSamp.get()); // out-of-bounds ignored safely
+            ok = renderAndExpect("sampler-repeat", *uvVb, 0u, *meta, 3u, 255u, 0u, 0u) && ok;
+            // Reset slots 0, 1, 2 cleanly back to defaults after readTexture() GPU idle -> clamps to green again.
+            dev.setBindlessSampler(0u, nullptr);
+            dev.setBindlessSampler(1u, nullptr);
+            dev.setBindlessSampler(2u, nullptr);
+            ok = renderAndExpect("sampler-reset-clamp", *uvVb, 0u, *meta, 3u, 0u, 255u, 0u) && ok;
+
+            if (ok)
+                std::fprintf(stderr, "[selftest] ok   gpu m2 rhi (%s): region+copy+instanced+bindlessSampler\n",
+                             rhi::backendName(bk));
+            dev.unregisterBindlessTexture(whiteSlot);
+            dev.unregisterBindlessTexture(splitSlot);
+            return ok ? 0 : 1;
         }
     }
 

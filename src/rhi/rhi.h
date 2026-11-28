@@ -387,6 +387,12 @@ namespace rhi
 
         virtual std::unique_ptr<Buffer> createBuffer(const BufferDesc &desc, const void *data = nullptr) = 0;
         virtual void updateBuffer(Buffer &buffer, const void *data, size_t size) = 0; // from offset 0, the rest discarded
+        // Updates `[offset, offset + size)` of a static buffer (`!buffer.desc().dynamic`), preserving bytes outside
+        // the range. Ends any active pass so the transfer executes in command order.
+        virtual void updateBufferRegion(Buffer &buffer, size_t offset, const void *data, size_t size) = 0;
+        // Copies `size` bytes from `src + srcOffset` to `dst + dstOffset` on the GPU (requires `!dynamic` buffers).
+        // Ends any active pass and synchronizes barriers cleanly around the transfer.
+        virtual void copyBuffer(Buffer &dst, size_t dstOffset, Buffer &src, size_t srcOffset, size_t size) = 0;
 
         virtual std::unique_ptr<Sampler> createSampler(const SamplerDesc &desc) = 0;
         virtual std::unique_ptr<Pipeline> createPipeline(const PipelineDesc &desc) = 0;
@@ -423,6 +429,9 @@ namespace rhi
         // the vertices `instanceCount` times; the vertex shader tells them apart by SV_InstanceID (0..instanceCount-1)
         virtual void drawInstanced(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex = 0) = 0;
         virtual void drawIndexed(uint32_t indexCount, uint32_t firstIndex = 0, int32_t baseVertex = 0) = 0;
+        // Draws `instanceCount` indexed instances starting at `firstInstance` (SV_InstanceID / instance-rate stream 1).
+        virtual void drawIndexedInstanced(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t baseVertex,
+                                          uint32_t firstInstance) = 0;
         // Executes indirect indexed draws with GPU-supplied count inside an active `beginPass`/`endPass` with bound
         // `Pipeline` and `IndexBuffer`. `argBuffer` & `countBuffer` require `BufferUsage::Indirect` (`dynamic = false`);
         // offsets must be 4-byte aligned; `stride == 20` (`DrawIndexedArguments`); GPU count must be <= `maxDraws`.
@@ -501,6 +510,13 @@ namespace rhi
         }
         // Unregisters a bindless slot previously returned by `registerBindlessTexture` (0u is ignored).
         virtual void unregisterBindlessTexture(uint32_t slot) { (void)slot; }
+        // Updates Set 1 `gBindlessSamplers[slot]` (`slot < 16`) on bindless-capable devices. `nullptr` resets slot 1 to
+        // default linear and all other slots (including 0) to default point. Call outside active GPU use of `slot`.
+        virtual void setBindlessSampler(uint32_t slot, Sampler *sampler)
+        {
+            (void)slot;
+            (void)sampler;
+        }
 
         virtual void pushMarker(const char *name) = 0; // debugger / profiler annotations
         virtual void popMarker() = 0;
