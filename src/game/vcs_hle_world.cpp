@@ -7,7 +7,8 @@
 // Default (PS2X_HLE=0 turns it off): draw world packets natively instead (GS::submitNative, vertex program vs_world in
 // src/render/shaders/gs_draw.hlsl): the VU1 program is skipped; culled packets draw nothing; packets the VU would
 // clip go through GPU clipping at the clip test's near / far planes (PS2X_HLE_CLIPPER_REF=1 or PS2X_HLE_CLIPPED=0
-// routes them through the C++ clipper vcs_vu_clipper.cpp as a verification reference; PS2X_HLE_CLIPPER=0 uses VU1).
+// routes clipped world (VcsWorld) packets through the C++ clipper vcs_vu_clipper.cpp as a verification reference,
+// and on that CPU-clipper path PS2X_HLE_CLIPPER=0 falls back to VU1; drawNativeRigid / drawNativeLit stay GPU-clipped).
 #include "runtime/ps2_hle_survey.h"
 #include "runtime/ps2_vu1_tap.h"
 #include "vcs_vu_clipper.h"
@@ -2178,13 +2179,14 @@ namespace
             return true; // the VU program ends without drawing or touching VU memory the game reads
         }
         const bool clipped = (any & 0xFC0u) != 0u;
-        // Clipped packets go through GPU clipping natively by default (gs_draw.hlsl: homogeneous clip space +
-        // SV_ClipDistance0 at the clip test's near / far planes). Set PS2X_HLE_CLIPPER_REF=1 (or PS2X_HLE_CLIPPED=0)
-        // to route them through the C++ clipper (vcs_vu_clipper.cpp) as a reference; PS2X_HLE_CLIPPER=0 runs VU1.
+        // Clipped world (VcsWorld) packets go through GPU clipping natively by default (gs_draw.hlsl: homogeneous clip
+        // space + SV_ClipDistance0 at the clip test's near / far planes). Set PS2X_HLE_CLIPPER_REF=1 (or
+        // PS2X_HLE_CLIPPED=0) to route them through the C++ clipper (vcs_vu_clipper.cpp) as a reference; only on that
+        // CPU-clipper path does PS2X_HLE_CLIPPER=0 fall back to VU1 (drawNativeRigid / drawNativeLit stay GPU-clipped).
         static const bool clipperRef = [] {
             const char *r = std::getenv("PS2X_HLE_CLIPPER_REF");
-            if (r && r[0] == '1')
-                return true;
+            if (r && *r)
+                return r[0] == '1';
             const char *c = std::getenv("PS2X_HLE_CLIPPED");
             return c && c[0] == '0';
         }();

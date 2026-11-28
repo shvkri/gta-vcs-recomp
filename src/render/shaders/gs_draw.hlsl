@@ -50,8 +50,7 @@ struct VSOut
     float4 col : COLOR0;
     nointerpolation float4 colFlat : COLOR1; // the recorder gives flat primitives one colour on every vertex
     float fog : TEXCOORD1;
-    float depth : TEXCOORD2;
-    float wClip : TEXCOORD3;         // screen-space linear weight for col / fog (avoids noperspective across pos.w <= 0)
+    float wClip : TEXCOORD2;         // screen-space linear weight for col / fog (avoids noperspective across pos.w <= 0)
     float2 clip : SV_ClipDistance0; // native draws: the PS2 clip test's near / far planes
 #if VCS_SPIRV
     [[vk::builtin("PointSize")]] float psize : PSIZE; // Vulkan points need one (D3D11's are always 1 pixel)
@@ -63,7 +62,6 @@ VSOut vs_main(VSIn i)
     VSOut o;
     const float2 p = (i.pos.xy + rtOrigin.z) / targetRtFix.xy;
     o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, i.pos.z, 1.0);
-    o.depth = i.pos.z;
     o.stq = i.stq;
     o.col = i.col;
     o.colFlat = i.col;
@@ -89,17 +87,16 @@ cbuffer Native : register(b1)
 //   12-14 light direction rows (lanes = lights), 15-18 light colours * material, 19 ambient * material, 20 clamp,
 //   21.x material alpha
 
-// Homogeneous clip-space position / STQ / clip planes from GS window position S and clip-test position C
-// (no pre-clip divide by S.w or non-linear trunc/min so GPU clipping across w <= 0 stays exact).
-void nativePosition(float4 S, float4 C, float3 st, inout VSOut o)
+// Homogeneous clip-space position / STQ / clip planes from GS window position S and clip-test position C,
+// parameterized on XYOFFSET.xy + Z scale (no pre-clip divide by S.w or non-linear trunc/min across w <= 0).
+void nativePosition(float4 S, float4 C, float3 st, float3 xyOffAndZScale, inout VSOut o)
 {
-    const float2 off = rtOrigin.z - nat[31].xy;
+    const float2 off = rtOrigin.z - xyOffAndZScale.xy;
     const float2 invTarget = 2.0 / targetRtFix.xy;
     const float cx = (S.x + off.x * S.w) * invTarget.x - S.w;
     const float cy = S.w - (S.y + off.y * S.w) * invTarget.y;
-    const float cz = S.z * nat[31].z;
+    const float cz = S.z * xyOffAndZScale.z;
     o.pos = float4(cx, cy, cz, S.w);
-    o.depth = S.w > 0.0 ? clamp(cz / S.w, 0.0, 1.0) : 1.0;
     o.clip = float2(C.z + C.w, C.w - C.z); // the PS2 clip test's near / far planes
     o.stq = st; // un-divided; perspective-correct interpolation restores st across near-clipped edges
     o.wClip = max(S.w, 1.0);
@@ -139,7 +136,7 @@ VSOut vs_world(WorldIn i)
     VSOut o = (VSOut)0;
     const float4 S = nat[0] * i.pos.x + nat[1] * i.pos.y + nat[2] * i.pos.z + nat[3];
     const float4 C = nat[11] * i.pos.x + nat[12] * i.pos.y + nat[13] * i.pos.z + nat[14];
-    nativePosition(S, C, nat[4].xyz * i.uv.x + nat[5].xyz * i.uv.y + nat[6].xyz * i.uv.z, o);
+    nativePosition(S, C, nat[4].xyz * i.uv.x + nat[5].xyz * i.uv.y + nat[6].xyz * i.uv.z, nat[31].xyz, o);
     const float4 c = float4(i.col & 0xFF, (i.col >> 8) & 0xFF, (i.col >> 16) & 0xFF, i.col >> 24);
     nativeShade(trunc(min(nat[8] + nat[7] * c, nat[9])) / 255.0, nativeFog(nat[10], S.w), o);
     return o;
@@ -159,7 +156,7 @@ VSOut litVertex(LitIn i, float4 m[4], float4 c4[4], float4 l[3])
     VSOut o = (VSOut)0;
     const float4 S = m[0] * i.pos.x + m[1] * i.pos.y + m[2] * i.pos.z + m[3];
     const float4 C = c4[0] * i.pos.x + c4[1] * i.pos.y + c4[2] * i.pos.z + c4[3];
-    nativePosition(S, C, nat[4].xyz * i.uv.x + nat[5].xyz * i.uv.y + nat[6].xyz * i.uv.z, o);
+    nativePosition(S, C, nat[4].xyz * i.uv.x + nat[5].xyz * i.uv.y + nat[6].xyz * i.uv.z, nat[31].xyz, o);
     const float4 d = max(l[0] * i.nrm.x + l[1] * i.nrm.y + l[2] * i.nrm.z, 0.0);
     const float4 c = trunc(min(nat[20], nat[15] * d.x + nat[16] * d.y + nat[17] * d.z + nat[18] * d.w + nat[19]));
     nativeShade(float4(c.rgb, nat[21].x) / 255.0, nativeFog(nat[7], S.w), o);
@@ -452,7 +449,7 @@ PSOut ps_main(VSOut i)
     // GS Z is Z24/Z32 / 2^n: written directly (going through GL's NDC rounded near values and collapsed far ones; with
     // D3D / Vulkan's 0..1 depth the rasterised value is the same: SHADER_DEPTH 0)
 #if SHADER_DEPTH
-    o.depth = i.depth;
+    o.depth = i.pos.z;
 #endif
     const float invW = 1.0 / max(i.wClip, 1e-6);
     const float4 vc = floor((linearIipFgeAte.y == 1 ? i.col * invW : i.colFlat) * 255.0 + 0.5);
