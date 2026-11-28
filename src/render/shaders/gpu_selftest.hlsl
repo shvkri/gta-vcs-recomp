@@ -22,25 +22,40 @@ RWStructuredBuffer<SelfTestCmd> gOutArgs : register(u0, space0);
 RWStructuredBuffer<uint> gOutCount : register(u1, space0);
 RWStructuredBuffer<uint> gOutChunkIds : register(u2, space0);
 RWStructuredBuffer<SelfTestMeta> gOutMeta : register(u3, space0);
+#ifdef VCS_SPIRV
+[[vk::image_format("rgba8")]]
+#endif
+RWTexture2D<unorm float4> gOutTex : register(u8, space0);
 
 [numthreads(1, 1, 1)]
 void cs_selftest(uint3 dtid : SV_DispatchThreadID) {
     if (dtid.x != 0u)
         return;
+    const float4 texel = float4(1.0f, 128.0f / 255.0f, 64.0f / 255.0f, 1.0f);
+    for (uint y = 0u; y < 2u; ++y)
+        for (uint x = 0u; x < 2u; ++x)
+            gOutTex[uint2(x, y)] = texel;
     SelfTestCmd cmd;
     cmd.indexCount = 6u;
     cmd.instanceCount = 1u;
     cmd.firstIndex = 0u;
     cmd.baseVertex = 0;
-    cmd.startInstance = 0u;
+    cmd.startInstance = 1u;
     gOutArgs[0] = cmd;
     gOutCount[0] = 1u;
+    gOutCount[1] = 0u;
     gOutChunkIds[0] = 0u;
+    gOutChunkIds[1] = 1u;
+    SelfTestMeta poison;
+    poison.tint = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    poison.texIndex = 0u;
+    poison.pad0 = poison.pad1 = poison.pad2 = 0u;
+    gOutMeta[0] = poison;
     SelfTestMeta m;
     m.tint = float4(asfloat(pMetaCount.y), asfloat(pMetaCount.z), asfloat(pMetaCount.w), 1.0f);
     m.texIndex = pMetaCount.x;
     m.pad0 = m.pad1 = m.pad2 = 0u;
-    gOutMeta[0] = m;
+    gOutMeta[1] = m;
 }
 
 StructuredBuffer<SelfTestMeta> gInMeta : register(t8, space0);

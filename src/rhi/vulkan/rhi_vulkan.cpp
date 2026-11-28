@@ -67,14 +67,15 @@ namespace rhi
         constexpr uint32_t kBindlessSamplers = 16;
         constexpr VkDeviceSize kRingChunk = 8u << 20;
         constexpr VkDeviceSize kRingAlign = 256; // >= minUniformBufferOffsetAlignment everywhere
-        // who reads a buffer the RHI updates by a copy: vertex / index input, constants / storage / indirect
+        // who uses a buffer the RHI updates by a copy: vertex / index input, constants / storage (read or write WAW) / indirect
         constexpr VkPipelineStageFlags2 kBufferReaders =
             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
             VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
         constexpr VkAccessFlags2 kBufferReads =
             VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
-            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
 
         // PS2X_RHI_LOG_MEMORY=1: every device memory allocation / free VMA makes, with its size and the time it took
         // (block churn while driving: a new block is a driver buffer made, cleared and mapped on the calling thread)

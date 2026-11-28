@@ -821,6 +821,7 @@ namespace rhi
             uint32_t mips = 1, samples = 1;
             D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;   // now (every subresource)
             D3D12_RESOURCE_STATES resting = D3D12_RESOURCE_STATE_COMMON; // between operations, outside a pass that targets it
+            uint32_t bindlessRefs = 0;                                   // active registrations in Set 1 bindless table
         };
 
         class DxBuffer final : public Buffer
@@ -1096,6 +1097,8 @@ namespace rhi
 
                 if (m_caps.bindlessTextures)
                 {
+                    m_bindlessActive.assign(kMaxBindless, false);
+                    m_bindlessSlots.assign(kMaxBindless, nullptr);
                     const D3D12_CPU_DESCRIPTOR_HANDLE srvCpuBase = m_views->GetCPUDescriptorHandleForHeapStart();
                     for (UINT i = 0; i < kMaxBindless; ++i)
                     {
@@ -1846,6 +1849,29 @@ namespace rhi
                             return;
                         }
                 }
+                auto roTexReadable = [](const DxTexture *t) {
+                    return t && t->samples == 1u && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
+                };
+                for (uint32_t i = 0; i < kStorageSlots; ++i)
+                {
+                    DxTexture *roTex = m_computeRoTex[i].tex;
+                    const uint32_t roMip = m_computeRoTex[i].mip;
+                    if (!roTexReadable(roTex) || (roMip != ~0u && roMip >= roTex->mips))
+                        continue;
+                    for (uint32_t j = 0; j < kStorageSlots; ++j)
+                    {
+                        DxTexture *rwTex = m_computeRwTex[j].tex;
+                        const uint32_t rwMip = m_computeRwTex[j].mip;
+                        if (rwTex == roTex && (rwTex->desc().usage & UsageStorage) && rwMip < rwTex->mips &&
+                            (roMip == ~0u || rwMip == roMip))
+                        {
+                            std::fprintf(stderr,
+                                         "[rhi] d3d12 dispatch: same texture subresource bound to SRV and UAV ('%s')\n",
+                                         roTex->desc().name ? roTex->desc().name : "?");
+                            return;
+                        }
+                    }
+                }
                 if (m_inPass)
                     endPassInternal();
 
@@ -1865,8 +1891,11 @@ namespace rhi
                 D3D12_GPU_DESCRIPTOR_HANDLE gpuBase{};
                 allocFrameViews(kStorageSlots * 4u, cpuBase, gpuBase);
 
-                auto roTexReadable = [](const DxTexture *t) {
-                    return t && t->samples == 1u && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
+                auto markBindlessDirty = [&](DxTexture *t) {
+                    if (t && t->bindlessRefs > 0u &&
+                        std::find(m_bindlessDirtyTextures.begin(), m_bindlessDirtyTextures.end(), t) ==
+                            m_bindlessDirtyTextures.end())
+                        m_bindlessDirtyTextures.push_back(t);
                 };
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
@@ -1877,6 +1906,7 @@ namespace rhi
                             transition(*t, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                         else if (mip < t->mips)
                             transitionSubresource(*t, mip, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        markBindlessDirty(t);
                     }
                     if (DxBuffer *b = m_computeRoBufs[i].buf; b && b->ownedResource)
                         transitionBufferRead(*b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1884,7 +1914,10 @@ namespace rhi
                         transitionBuffer(*b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     if (DxTexture *t = m_computeRwTex[i].tex;
                         t && (t->desc().usage & UsageStorage) && m_computeRwTex[i].mip < t->mips)
+                    {
                         transitionSubresource(*t, m_computeRwTex[i].mip, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        markBindlessDirty(t);
+                    }
                 }
                 flushBarriers();
 
@@ -1987,26 +2020,52 @@ namespace rhi
             uint32_t registerBindlessTexture(Texture *texture, Sampler *sampler) override
             {
                 (void)sampler;
-                if (!m_caps.bindlessTextures || !texture)
+                if (!m_caps.bindlessTextures || !texture || m_bindlessActive.empty())
                     return 0u;
                 auto *t = static_cast<DxTexture *>(texture);
-                if (t->samples != 1u || !t->srv.ptr)
+                if (t->samples != 1u || !t->srv.ptr || t->resting != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
                     return 0u;
                 const UINT slot = m_core->allocBindlessSlot();
-                if (slot == 0u)
+                if (slot == 0u || slot >= kMaxBindless)
                     return 0u;
                 const D3D12_CPU_DESCRIPTOR_HANDLE dst{m_views->GetCPUDescriptorHandleForHeapStart().ptr +
                                                     SIZE_T(kBindlessSrvBase + slot) * m_viewIncrement};
                 m_core->device->CopyDescriptorsSimple(1, dst, t->srv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                m_bindlessActive[slot] = true;
+                m_bindlessSlots[slot] = t;
+                ++t->bindlessRefs;
+                if ((!t->subState.empty() || t->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) &&
+                    std::find(m_bindlessDirtyTextures.begin(), m_bindlessDirtyTextures.end(), t) ==
+                        m_bindlessDirtyTextures.end())
+                    m_bindlessDirtyTextures.push_back(t);
                 return slot;
             }
 
             void unregisterBindlessTexture(uint32_t slot) override
             {
-                if (!m_caps.bindlessTextures || slot == 0u || slot >= kMaxBindless)
+                if (!m_caps.bindlessTextures || m_bindlessActive.empty() || slot == 0u || slot >= kMaxBindless ||
+                    !m_bindlessActive[slot])
                     return;
+                m_bindlessActive[slot] = false;
+                if (DxTexture *t = m_bindlessSlots[slot])
+                {
+                    if (t->bindlessRefs > 0u)
+                        --t->bindlessRefs;
+                    m_bindlessSlots[slot] = nullptr;
+                }
                 Core *c = m_core.get();
-                c->defer([c, slot] { c->freeBindlessSlot(slot); });
+                ComPtr<ID3D12DescriptorHeap> views = m_views;
+                const D3D12_CPU_DESCRIPTOR_HANDLE nullSrv = m_nullSrv;
+                const UINT inc = m_viewIncrement;
+                c->defer([c, views, nullSrv, inc, slot] {
+                    if (c->alive && views && nullSrv.ptr)
+                    {
+                        const D3D12_CPU_DESCRIPTOR_HANDLE dst{views->GetCPUDescriptorHandleForHeapStart().ptr +
+                                                            SIZE_T(kBindlessSrvBase + slot) * inc};
+                        c->device->CopyDescriptorsSimple(1, dst, nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                    c->freeBindlessSlot(slot);
+                });
             }
 
             void pushMarker(const char *name) override
@@ -2322,7 +2381,8 @@ namespace rhi
                 const uint32_t w = sized.width, h = sized.height;
                 const bool msaa = desc.samples > 1u;
                 const bool isStorage = (desc.usage & UsageStorage) != 0;
-                if (isStorage && (msaa || blockCompressed(desc.format) || (desc.usage & (UsageDynamic | UsageDepth))))
+                if (isStorage && (msaa || blockCompressed(desc.format) || desc.format == Format::BGRA8 ||
+                                  desc.format == Format::Unknown || (desc.usage & (UsageDynamic | UsageDepth))))
                 {
                     std::fprintf(stderr,
                                  "[rhi] D3D12 storage texture '%s' rejected (requires single-sampled non-depth non-dynamic uncompressed)\n",
@@ -2733,6 +2793,13 @@ namespace rhi
                 for (uint32_t i = 1; i < kTextureSlots; ++i)
                     if (m_textures[i] || m_samplers[i])
                         m_extraTexMask |= static_cast<uint8_t>(1u << (i - 1u));
+                if (!m_bindlessDirtyTextures.empty())
+                    m_bindlessDirtyTextures.erase(
+                        std::remove(m_bindlessDirtyTextures.begin(), m_bindlessDirtyTextures.end(), object),
+                        m_bindlessDirtyTextures.end());
+                for (DxTexture *&slotTex : m_bindlessSlots)
+                    if (slotTex == object)
+                        slotTex = nullptr;
                 if (object == m_pipeline)
                     m_pipeline = nullptr;
                 if (object == m_computePipeline)
@@ -3335,6 +3402,24 @@ namespace rhi
                         m_texturesDirty = false;
                     }
                 }
+                if (m_pipeline->desc.bindless && !m_bindlessDirtyTextures.empty())
+                {
+                    for (size_t i = m_bindlessDirtyTextures.size(); i-- > 0;)
+                    {
+                        DxTexture *bt = m_bindlessDirtyTextures[i];
+                        if (!bt || bt->bindlessRefs == 0u)
+                        {
+                            m_bindlessDirtyTextures.erase(m_bindlessDirtyTextures.begin() + static_cast<ptrdiff_t>(i));
+                            continue;
+                        }
+                        if (bt == m_passColor || bt == m_passDepth)
+                            continue;
+                        if (!bt->subState.empty() || bt->state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                            transition(*bt, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        m_bindlessDirtyTextures.erase(m_bindlessDirtyTextures.begin() + static_cast<ptrdiff_t>(i));
+                    }
+                    flushBarriers();
+                }
                 bool hasGfxStorage = false;
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                     if (DxBuffer *b = m_gfxStorage[i].buf; b && b->ownedResource)
@@ -3842,6 +3927,9 @@ namespace rhi
             UINT m_samplerNext = 0;
             D3D12_CPU_DESCRIPTOR_HANDLE m_nullSrv{}, m_nullBufferSrv{}, m_nullBufferUav{}, m_nullTextureUav{};
             D3D12_GPU_DESCRIPTOR_HANDLE m_bindlessSrvGpu{}, m_bindlessSamplerGpu{};
+            std::vector<bool> m_bindlessActive;
+            std::vector<DxTexture *> m_bindlessSlots;
+            std::vector<DxTexture *> m_bindlessDirtyTextures;
             std::unique_ptr<Sampler> m_defaultSampler, m_linearSampler;
             ComPtr<ID3D12Resource> m_zeroBuffer;
             D3D12_GPU_VIRTUAL_ADDRESS m_zeroVa = 0;

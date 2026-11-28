@@ -242,12 +242,12 @@ namespace vcs
             return (cmpFail ? 1 : 0) + (sphFail ? 1 : 0);
         }
 
-        // Headless GPU smoke test for compute -> UAV barrier -> indirect indexed draw with bindless texture sampling.
+        // Headless GPU smoke test for compute -> storage texture & UAV barrier -> indirect indexed draw with bindless sampling.
         int checkGpuComputeIndirect()
         {
             int fails = 0;
             const char *rhiDebugEnv = std::getenv("PS2X_RHI_DEBUG");
-            const bool rhiDebug = rhiDebugEnv && *rhiDebugEnv != '0';
+            const bool rhiDebug = rhiDebugEnv && *rhiDebugEnv && *rhiDebugEnv != '0';
             for (rhi::Backend bk : {rhi::Backend::D3D12, rhi::Backend::Vulkan})
             {
                 if (!rhi::backendBuilt(bk))
@@ -264,7 +264,10 @@ namespace vcs
                 if (!dev)
                 {
                     if (bk == rhi::Backend::Vulkan)
+                    {
+                        std::fprintf(stderr, "[selftest] skip gpu compute->indirect (Vulkan): %s\n", err.c_str());
                         continue; // optional if no Vulkan ICD installed
+                    }
                     std::fprintf(stderr, "[selftest] FAIL rhi(%s): %s\n", rhi::backendName(bk), err.c_str());
                     ++fails;
                     continue;
@@ -288,21 +291,16 @@ namespace vcs
                 auto vb = dev->createBuffer({sizeof(quad), rhi::BufferUsage::Vertex, false, "st vb"}, quad);
                 auto ib = dev->createBuffer({sizeof(idx), rhi::BufferUsage::Index, false, "st ib"}, idx);
                 auto args = dev->createBuffer({20, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st args", 20});
-                auto cnt = dev->createBuffer({4, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cnt", 4});
-                auto ids = dev->createBuffer({4, rhi::BufferUsage::Storage | rhi::BufferUsage::Vertex, false, "st ids", 4});
-                auto meta = dev->createBuffer({32, rhi::BufferUsage::Storage, false, "st meta", 32});
+                auto cnt = dev->createBuffer({8, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cnt", 4});
+                auto ids = dev->createBuffer({8, rhi::BufferUsage::Storage | rhi::BufferUsage::Vertex, false, "st ids", 4});
+                auto meta = dev->createBuffer({64, rhi::BufferUsage::Storage, false, "st meta", 32});
                 auto cb = dev->createBuffer({16, rhi::BufferUsage::Constant, true, "st cb"});
-                const uint32_t texel[4] = {0xFF4080FFu, 0xFF4080FFu, 0xFF4080FFu, 0xFF4080FFu}; // RGBA8 (255,128,64,255)
-                auto tex = dev->createTexture({2, 2, rhi::Format::RGBA8, rhi::UsageSampled, "st tex"}, texel, 8);
+                auto tex = dev->createTexture({2, 2, rhi::Format::RGBA8, rhi::UsageSampled | rhi::UsageStorage, "st tex"});
                 auto samp = dev->createSampler({});
                 auto rt = dev->createTexture({64, 64, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st rt"});
                 const uint32_t slot = dev->registerBindlessTexture(tex.get(), samp.get());
-                auto toBits = [](float f) {
-                    uint32_t u;
-                    std::memcpy(&u, &f, 4);
-                    return u;
-                };
-                const uint32_t params[4] = {slot, toBits(0.5f), toBits(1.0f), toBits(1.0f)};
+                const uint32_t params[4] = {slot, std::bit_cast<uint32_t>(0.5f), std::bit_cast<uint32_t>(1.0f),
+                                            std::bit_cast<uint32_t>(1.0f)};
                 if (cb)
                     dev->updateBuffer(*cb, params, sizeof(params));
 
@@ -321,9 +319,13 @@ namespace vcs
                 };
                 pd.name = "gpu selftest gfx";
                 auto gp = dev->createPipeline(pd);
-                bool ok = cs && gp && vb && ib && args && cnt && ids && meta && cb && tex && samp && rt && slot > 0u;
+                const bool created = cs && gp && vb && ib && args && cnt && ids && meta && cb && tex && samp && rt && slot > 0u;
                 std::vector<uint8_t> px(64u * 64u * 4u, 0);
-                if (ok)
+                std::vector<uint8_t> pxZero(64u * 64u * 4u, 0xCCu);
+                bool readOk = false;
+                bool drawOk = false;
+                bool drawZeroOk = false;
+                if (created)
                 {
                     dev->setComputePipeline(cs.get());
                     dev->setComputeConstants(0, cb.get());
@@ -331,12 +333,15 @@ namespace vcs
                     dev->setStorageBuffer(1, cnt.get(), false);
                     dev->setStorageBuffer(2, ids.get(), false);
                     dev->setStorageBuffer(3, meta.get(), false);
+                    dev->setStorageTexture(0, tex.get(), 0, false);
                     dev->dispatch(1, 1, 1);
+                    dev->uavBarrier(args.get(), tex.get());
                     dev->uavBarrier();
 
                     rhi::PassDesc pass{};
                     pass.color = rt.get();
                     pass.clearColor = true;
+                    pass.clearRgba[3] = 0.0f;
                     pass.name = "gpu selftest pass";
                     dev->beginPass(pass);
                     dev->setPipeline(*gp);
@@ -347,13 +352,50 @@ namespace vcs
                     dev->drawIndexedIndirectCount(*args, 0, *cnt, 0, 1, 20);
                     dev->endPass();
 
-                    ok = dev->readTexture(*rt, 0, 0, 64, 64, px.data(), 64u * 4u);
+                    readOk = dev->readTexture(*rt, 0, 0, 64, 64, px.data(), 64u * 4u);
+                    if (readOk)
+                    {
+                        drawOk = true;
+                        for (size_t i = 0; i < px.size(); i += 4u)
+                        {
+                            if (std::abs(int(px[i + 0]) - 128) > 2 || std::abs(int(px[i + 1]) - 128) > 2 ||
+                                std::abs(int(px[i + 2]) - 64) > 2 || px[i + 3] < 253)
+                            {
+                                drawOk = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Zero-count indirect draw (countOffset = 4 -> gOutCount[1] == 0) must keep cleared target untouched.
+                    pass.name = "gpu selftest zero-count";
+                    dev->beginPass(pass);
+                    dev->setPipeline(*gp);
+                    dev->setVertexBufferSlot(0, vb.get(), 0, sizeof(V));
+                    dev->setVertexBufferSlot(1, ids.get(), 0, 4);
+                    dev->setIndexBuffer(*ib, false);
+                    dev->setGraphicsStorageBuffer(0, meta.get());
+                    dev->drawIndexedIndirectCount(*args, 0, *cnt, 4, 1, 20);
+                    dev->endPass();
+                    if (dev->readTexture(*rt, 0, 0, 64, 64, pxZero.data(), 64u * 4u))
+                    {
+                        drawZeroOk = std::all_of(pxZero.begin(), pxZero.end(), [](uint8_t v) { return v == 0u; });
+                    }
+                    else
+                    {
+                        readOk = false;
+                    }
                 }
                 const size_t off = (32u * 64u + 32u) * 4u;
-                ok = ok && std::abs(int(px[off + 0]) - 128) <= 2 && std::abs(int(px[off + 1]) - 128) <= 2 &&
-                     std::abs(int(px[off + 2]) - 64) <= 2 && px[off + 3] >= 253;
-                std::fprintf(stderr, "[selftest] %s gpu compute->indirect (%s): rgba=(%u,%u,%u,%u) slot=%u\n",
-                             ok ? "ok  " : "FAIL", rhi::backendName(bk), px[off + 0], px[off + 1], px[off + 2], px[off + 3], slot);
+                const bool ok = created && readOk && drawOk && drawZeroOk;
+                const char *stage = !created ? "create" : !readOk ? "readback" : !drawOk ? "draw" : "zeroCount";
+                if (ok)
+                    std::fprintf(stderr, "[selftest] ok   gpu compute->indirect (%s): rgba=(%u,%u,%u,%u) slot=%u\n",
+                                 rhi::backendName(bk), px[off + 0], px[off + 1], px[off + 2], px[off + 3], slot);
+                else
+                    std::fprintf(stderr, "[selftest] FAIL gpu compute->indirect (%s) stage=%s: rgba=(%u,%u,%u,%u) slot=%u\n",
+                                 rhi::backendName(bk), stage, px[off + 0], px[off + 1], px[off + 2], px[off + 3], slot);
+                dev->unregisterBindlessTexture(slot);
                 dev->unregisterBindlessTexture(slot);
                 fails += ok ? 0 : 1;
             }
