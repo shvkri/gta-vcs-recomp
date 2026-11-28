@@ -414,12 +414,12 @@ Expected: Clean compile across all RHI backends.
 
 ---
 
-### Task 3: D3D12 Offscreen, Compute/UAV, Bindless Set 1 & `ExecuteIndirect` (`rhi_d3d12.cpp`)
+### Task 3: D3D12 Offscreen, Compute/UAV, Bindless Set 1 & `ExecuteIndirect` (`rhi_d3d12.cpp`) — DONE (`362586e` -> `7623d97`, Reviewed & Approved)
 
 **Files:**
 - Modify: `D:/Games/vcs-agent/src/rhi/d3d12/rhi_d3d12.cpp`
 
-- [ ] **Step 1: Add `DxComputePipeline`, capability flags, `m_offscreen`, and dedicated storage `DxBuffer` + `DxTexture` UAV views**
+- [x] **Step 1: Add `DxComputePipeline`, capability flags, `m_offscreen`, and dedicated storage `DxBuffer` + `DxTexture` UAV views**
 
 1. Add class `DxComputePipeline final : public ComputePipeline`:
    ```cpp
@@ -449,7 +449,7 @@ Expected: Clean compile across all RHI backends.
 3. Extend `DxTexture`: store `std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> levelUav;` (created per-mip on demand in `ensureLevelUav(mip)` when `desc().usage & UsageStorage`), adding `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` in `makeTexture` when `desc.usage & UsageStorage`.
 4. Extend `Core`: add bindless slot allocator (`kMaxBindless = 4096` slots stored at `m_views` tail `kViewsPerFrame * kFrames + kPersistTables * kTextureSlots`, slot `0` reserved as `m_nullSrv`, slots `1..4095` managed via `m_bindlessFree` + `core->defer`).
 
-- [ ] **Step 2: Create Compute Root Signature, Expanded Graphics Root Signature & `m_indirectSig`**
+- [x] **Step 2: Create Compute Root Signature, Expanded Graphics Root Signature & `m_indirectSig`**
 
 1. In `createRootSignature`:
    - Keep `params[0..3]` (`b0..b3`), `params[4]` (`t0..t7`, visibility `ALL` so `VS` & `PS` can read), `params[5]` (`s0..s7`, `PIXEL`):
@@ -465,7 +465,7 @@ Expected: Clean compile across all RHI backends.
      `m_caps.maxBindlessTextures = m_caps.bindlessTextures ? 4096u : 0u;`
    - If `!m_hwnd`, set `m_offscreen = true`, skip `CreateSwapChainForHwnd`, allocate a `std::max(1u, desc.width) x std::max(1u, desc.height)` `RGBA8` `UsageRenderTarget | UsageSampled` `m_offscreenBack`, and make `present()` return early when `m_offscreen`.
 
-- [ ] **Step 3: Implement Compute/Indirect/Bindless Command Recording**
+- [x] **Step 3: Implement Compute/Indirect/Bindless Command Recording**
 
 Implement:
 - `transitionBuffer(DxBuffer&, D3D12_RESOURCE_STATES)` (tracks `ownedState` and queues `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION` into `m_barriers`).
@@ -475,7 +475,7 @@ Implement:
 - `uavBarrier(buf, tex)`: appends `D3D12_RESOURCE_BARRIER_TYPE_UAV` (`{bufRes}` or `nullptr` global barrier) into `m_barriers` and flushes.
 - `drawIndexedIndirectCount`: runs `prepareDraw(true)`, binds Stream 1 `m_extraVb[1]` (`IASetVertexBuffers(1, 1, &vb1)`), transitions/binds Set 0 `t8..t11` `m_gfxStorage[]` & Set 1 bindless descriptor tables (`m_bindlessSrvGpu`, `m_bindlessSamplerGpu`), transitions `argBuf` and `countBuf` to `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT`, calls `flushBarriers()`, and executes `m_cmd->ExecuteIndirect(m_indirectSig.Get(), maxDraws, argRes, argOffset, cntRes, countOffset)`.
 
-- [ ] **Step 4: Compile check & D3D12 validation test build**
+- [x] **Step 4: Compile check & D3D12 validation test build**
 
 Run: `python D:/Games/vcs-agent/tools/build.py --opt lto`
 Expected: `rhi_d3d12.cpp` builds cleanly with exit code `0`.
