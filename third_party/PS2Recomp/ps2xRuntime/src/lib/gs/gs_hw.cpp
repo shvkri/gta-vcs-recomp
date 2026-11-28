@@ -12,6 +12,7 @@
 
 #include "render/gs_shaders.h" // [gta-recomp] D3D11 (RHI) execution
 #include "render/texture_replacements.h" // [gta-recomp] PCSX2-named PNG packs
+#include "render/world_gpu_types.h" // [gta-recomp] WorldArena GPU types and allocators
 #include "rhi/rhi.h"
 #include "runtime/ps2_hle_survey.h"
 
@@ -881,6 +882,7 @@ namespace
     {
         uint64_t key = 0;
         uint32_t stride = 0, count = 0;
+        uint32_t kind = 0; // GSNativeDraw::Kind
         int16_t minVertAlpha = -1;
         std::vector<uint8_t> bytes;
     };
@@ -1185,6 +1187,24 @@ namespace
         return on;
     }
 
+    // [gta-recomp] PS2X_GPU_DRIVEN=0: disable GPU-driven WorldArena (defaults ON when RHI capabilities support it).
+    static bool gpuDrivenWorldEnv()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("PS2X_GPU_DRIVEN");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+
+    bool gpuDrivenWorld(const rhi::Device &dev)
+    {
+        if (!gpuDrivenWorldEnv())
+            return false;
+        const rhi::DeviceCapabilities caps = dev.capabilities();
+        return caps.bindlessTextures && caps.compute && caps.indirectCount;
+    }
+
     void pageSize(uint32_t psm, uint32_t &w, uint32_t &h)
     {
         switch (psm)
@@ -1448,6 +1468,25 @@ namespace
             }
             m_ready = m_drawCb && m_quadCb && m_worldCb && m_point && m_linear && m_linearRepeat && m_blit && m_fillColor &&
                       m_fillDepth;
+            if (m_ready && gpuDrivenWorld(m_dev))
+                initWorldArena();
+        }
+
+        ~RhiExecutor()
+        {
+            if (m_gpuWorldReady)
+            {
+                for (auto &kv : m_textures)
+                {
+                    if (kv.second.bindlessSlot != 0u)
+                    {
+                        m_dev.unregisterBindlessTexture(kv.second.bindlessSlot);
+                        kv.second.bindlessSlot = 0u;
+                    }
+                }
+                for (uint32_t s = 0u; s < 10u; ++s)
+                    m_dev.setBindlessSampler(s, nullptr);
+            }
         }
 
         bool ready() const { return m_ready; }
@@ -1466,6 +1505,12 @@ namespace
         {
             m_execWide = f.shown != 0; // [gta-recomp] the shape the frame's drawing is for (shapeOf)
             resetExecStateCache();
+            if (m_gpuWorldReady)
+            {
+                ++m_arenaFrame;
+                m_vbAlloc.reclaim(m_arenaFrame, 3u);
+                m_ibAlloc.reclaim(m_arenaFrame, 3u);
+            }
             static const bool uploadLog = std::getenv("PS2X_HW_UPLOAD_LOG") != nullptr;
             if (uploadLog)
             {
@@ -1536,6 +1581,11 @@ namespace
                     d.name = t.replacement ? "replacement texture" : "gs texture"; // [gta-recomp]
                     d.mipLevels = m_anisotropy ? 0u : 1u; // [gta-recomp] anisotropic filtering samples a mip chain
                     const auto createStart = ps2x::hostNow(); // [gta-recomp] tex_create_us / tex_kb
+                    if (auto prev = m_textures.find(t.key); prev != m_textures.end() && prev->second.bindlessSlot != 0u)
+                    {
+                        m_dev.unregisterBindlessTexture(prev->second.bindlessSlot);
+                        prev->second.bindlessSlot = 0u;
+                    }
                     uint8_t texMinA = 0;
                     bool texStoch = false;
                     if (t.early) // [gta-recomp] made on a helper thread (makeTextureEarly / makeReplacementEarly / makeDecodeEarly)
@@ -1581,7 +1631,7 @@ namespace
                     }
                     {
                         const TexEntry &e = m_textures[t.key];
-                        m_texCache.put({t.key, e.tex.get(), e.minAlpha, e.stochastic, true});
+                        m_texCache.put({t.key, e.tex.get(), e.minAlpha, e.stochastic, true, e.bindlessSlot});
                     }
                     ps2perf::add(ps2perf::Counter::TexCreateUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                                     ps2x::hostNow() - createStart).count()));
@@ -1609,7 +1659,16 @@ namespace
                 {
                     const auto deleteStart = ps2x::hostNow(); // [gta-recomp] tex_create_us: releases too
                     const uint64_t k = f.texDeletes[c.index];
-                    m_textures.erase(k);
+                    auto it = m_textures.find(k);
+                    if (it != m_textures.end())
+                    {
+                        if (it->second.bindlessSlot != 0u)
+                        {
+                            m_dev.unregisterBindlessTexture(it->second.bindlessSlot);
+                            it->second.bindlessSlot = 0u;
+                        }
+                        m_textures.erase(it);
+                    }
                     m_texCache.erase(k);
                     ps2perf::add(ps2perf::Counter::TexCreateUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                                     ps2x::hostNow() - deleteStart).count()));
@@ -1708,6 +1767,8 @@ namespace
                     const MeshCreate &m = f.meshes[c.index];
                     if (m.bytes.empty()) // [gta-recomp] a merged native group's mesh that was cached (nativeMerge)
                         break;
+                    if (m_gpuWorldReady && m.kind == GSNativeDraw::VcsWorld && m.stride == 32u)
+                        ingestWorldMesh(m);
                     auto buf = m_dev.createBuffer({m.bytes.size(), rhi::BufferUsage::Vertex, false, "gs native mesh"}, m.bytes.data());
                     m_meshCache.put({m.key, buf.get(), m.minVertAlpha, true});
                     m_meshes[m.key] = {std::move(buf), m.minVertAlpha};
@@ -1716,6 +1777,16 @@ namespace
                 case CmdType::MeshDelete:
                 {
                     const uint64_t k = f.meshDeletes[c.index];
+                    if (m_gpuWorldReady)
+                    {
+                        auto it = m_arenaMeshes.find(k);
+                        if (it != m_arenaMeshes.end())
+                        {
+                            m_vbAlloc.deferFree(it->second.vbOffset, it->second.vbCount, m_arenaFrame);
+                            m_ibAlloc.deferFree(it->second.ibOffset, it->second.ibCount, m_arenaFrame);
+                            m_arenaMeshes.erase(it);
+                        }
+                    }
                     m_meshes.erase(k);
                     m_meshCache.erase(k);
                     break;
@@ -1745,6 +1816,8 @@ namespace
                                            size_t(n.instanceCount) * GSNativeDraw::kInstanceFloats * sizeof(float));
                         m_dev.setConstants(2, *m_instanceCb);
                     }
+                    if (m_gpuWorldReady && n.kind == GSNativeDraw::VcsWorld && n.s.tme && !n.s.texIsRt)
+                        (void)resolveBindlessTexSlot(n.s.texKey);
                     draw(n.s, 0, n.drawCount, &n);
                     if (timed)
                     {
@@ -3255,14 +3328,16 @@ namespace
                     }
                     else
                     {
+                        uint32_t texBindlessSlot = 0;
                         auto it = m_textures.find(s.texKey);
                         if (it != m_textures.end())
                         {
                             tex = it->second.tex.get();
                             texMinAlpha = it->second.minAlpha;
                             texStochastic = it->second.stochastic;
+                            texBindlessSlot = it->second.bindlessSlot;
                         }
-                        m_texCache.put({s.texKey, tex, texMinAlpha, texStochastic, true});
+                        m_texCache.put({s.texKey, tex, texMinAlpha, texStochastic, true, texBindlessSlot});
                     }
                 }
             }
@@ -3618,6 +3693,7 @@ namespace
             uint8_t minAlpha = 0;
             bool stochastic = false;
             bool valid = false;
+            uint32_t bindlessSlot = 0;
         };
         Cache2Way<TexSlot, 4096u> m_texCache;
         uint32_t m_lastHudSceneFbp = ~0u;
@@ -3667,8 +3743,255 @@ namespace
             std::unique_ptr<rhi::Texture> tex;
             bool stochastic = false;
             uint8_t minAlpha = 0;
+            uint32_t bindlessSlot = 0;
         };
         std::unordered_map<uint64_t, TexEntry> m_textures;
+
+        static constexpr uint32_t kInitialWorldVbVerts = 1048576u;   // 32 MiB @ 32 B WorldIn stride
+        static constexpr uint32_t kMaxWorldVbVerts = 8388608u;       // 256 MiB cap
+        static constexpr uint32_t kInitialWorldIbIndices = 4194304u; // 16 MiB @ 4 B uint32 index
+        static constexpr uint32_t kMaxWorldIbIndices = 33554432u;    // 128 MiB cap
+
+        struct ArenaMesh
+        {
+            uint32_t vbOffset = 0;
+            uint32_t vbCount = 0;
+            uint32_t ibOffset = 0;
+            uint32_t ibCount = 0;
+            float aabbMin[3]{};
+            float aabbMax[3]{};
+            float boundingSphere[4]{};
+            int16_t minVertAlpha = -1;
+            std::vector<uint32_t> prefixCounts;
+        };
+
+        void initWorldArena()
+        {
+            m_worldVb = m_dev.createBuffer(
+                {size_t(kInitialWorldVbVerts) * 32u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false,
+                 "world arena vb"});
+            m_worldIb = m_dev.createBuffer(
+                {size_t(kInitialWorldIbIndices) * sizeof(uint32_t), rhi::BufferUsage::Index | rhi::BufferUsage::Storage,
+                 false, "world arena ib"});
+            if (m_worldVb && m_worldIb)
+            {
+                m_worldVbCapVerts = kInitialWorldVbVerts;
+                m_worldIbCapIndices = kInitialWorldIbIndices;
+                m_vbAlloc.init(kInitialWorldVbVerts);
+                m_ibAlloc.init(kInitialWorldIbIndices);
+            }
+            if (!m_anisotropy)
+            {
+                m_linearClampRepeat = m_dev.createSampler({rhi::Filter::Linear, rhi::Wrap::Clamp, rhi::Wrap::Repeat});
+                m_linearRepeatClamp = m_dev.createSampler({rhi::Filter::Linear, rhi::Wrap::Repeat, rhi::Wrap::Clamp});
+            }
+            rhi::Sampler *bindlessSamplers[10] = {
+                m_point.get(),
+                m_linear.get(),
+                m_linearRepeat.get(),
+                m_gatherSampler[0][1].get(),
+                m_gatherSampler[1][0].get(),
+                m_gatherSampler[1][1].get(),
+                m_anisotropy ? m_anisoSampler[0][0].get() : m_linear.get(),
+                m_anisotropy ? m_anisoSampler[0][1].get() : m_linearClampRepeat.get(),
+                m_anisotropy ? m_anisoSampler[1][0].get() : m_linearRepeatClamp.get(),
+                m_anisotropy ? m_anisoSampler[1][1].get() : m_linearRepeat.get(),
+            };
+            const bool samplersOk = std::all_of(std::begin(bindlessSamplers), std::end(bindlessSamplers),
+                                                [](rhi::Sampler *s) { return s != nullptr; });
+            if (m_worldVb && m_worldIb && samplersOk && ensureChunkCapacity(4096u))
+            {
+                for (uint32_t s = 0u; s < 10u; ++s)
+                    m_dev.setBindlessSampler(s, bindlessSamplers[s]);
+                m_gpuWorldReady = true;
+            }
+            else
+            {
+                m_worldVb.reset();
+                m_worldIb.reset();
+                m_chunkIdVb.reset();
+                m_chunkMetaBuf.reset();
+                m_chunkConstBuf.reset();
+                m_linearClampRepeat.reset();
+                m_linearRepeatClamp.reset();
+                m_worldVbCapVerts = m_worldIbCapIndices = m_chunkCap = 0u;
+                m_vbAlloc.init(0u);
+                m_ibAlloc.init(0u);
+                m_gpuWorldReady = false;
+            }
+        }
+
+        bool ensureChunkCapacity(uint32_t minCap)
+        {
+            if (minCap <= m_chunkCap && m_chunkIdVb && m_chunkMetaBuf && m_chunkConstBuf)
+                return true;
+            uint32_t newCap = std::max<uint32_t>(m_chunkCap ? m_chunkCap : 4096u, 4096u);
+            while (newCap < minCap)
+            {
+                if (newCap > UINT32_MAX / 2u)
+                    return false;
+                newCap *= 2u;
+            }
+            std::vector<uint32_t> ids(newCap);
+            for (uint32_t i = 0u; i < newCap; ++i)
+                ids[i] = i;
+            auto newIdVb = m_dev.createBuffer(
+                {size_t(newCap) * sizeof(uint32_t), rhi::BufferUsage::Vertex, false, "world chunk ids"}, ids.data());
+            auto newMetaBuf = m_dev.createBuffer(
+                {size_t(newCap) * sizeof(render::GpuChunkMeta), rhi::BufferUsage::Storage, false, "world chunk meta",
+                 sizeof(render::GpuChunkMeta)});
+            auto newConstBuf = m_dev.createBuffer(
+                {size_t(newCap) * sizeof(render::GpuWorldConstants), rhi::BufferUsage::Storage, false, "world chunk consts",
+                 sizeof(render::GpuWorldConstants)});
+            if (!newIdVb || !newMetaBuf || !newConstBuf)
+                return false;
+            if (m_chunkCap > 0u && m_chunkMetaBuf && m_chunkConstBuf)
+            {
+                m_dev.copyBuffer(*newMetaBuf, 0u, *m_chunkMetaBuf, 0u, size_t(m_chunkCap) * sizeof(render::GpuChunkMeta));
+                m_dev.copyBuffer(*newConstBuf, 0u, *m_chunkConstBuf, 0u, size_t(m_chunkCap) * sizeof(render::GpuWorldConstants));
+            }
+            m_chunkIdVb = std::move(newIdVb);
+            m_chunkMetaBuf = std::move(newMetaBuf);
+            m_chunkConstBuf = std::move(newConstBuf);
+            m_chunkCap = newCap;
+            return true;
+        }
+
+        bool growArenaBuffer(std::unique_ptr<rhi::Buffer> &buf, uint32_t &capElems, render::ArenaFreeList &alloc,
+                             uint32_t needed, uint32_t elemBytes, rhi::BufferUsage usage, uint32_t maxCap,
+                             const char *debugName)
+        {
+            if (capElems == 0u || capElems >= maxCap)
+                return false;
+            const uint64_t trailing = alloc.trailingFreeCount();
+            const uint64_t neededTail = needed > trailing ? (uint64_t(needed) - trailing) : 0ull;
+            const uint64_t minTarget = uint64_t(capElems) + neededTail;
+            if (minTarget > maxCap)
+                return false;
+            uint32_t newCap = capElems;
+            while (uint64_t(newCap) < minTarget)
+                newCap = (newCap <= maxCap / 2u) ? (newCap * 2u) : maxCap;
+            auto newBuf = m_dev.createBuffer({size_t(newCap) * elemBytes, usage, false, debugName});
+            if (!newBuf)
+                return false;
+            if (buf && capElems > 0u)
+                m_dev.copyBuffer(*newBuf, 0u, *buf, 0u, size_t(capElems) * elemBytes);
+            buf = std::move(newBuf);
+            capElems = newCap;
+            alloc.growCapacity(newCap);
+            return true;
+        }
+
+        void ingestWorldMesh(const MeshCreate &m)
+        {
+            const uint32_t maxVerts = static_cast<uint32_t>(m.bytes.size() / 32u);
+            const uint32_t vertCount = (m.count > 0u && m.count <= maxVerts) ? m.count : maxVerts;
+            if (vertCount == 0u)
+                return;
+            if (auto prev = m_arenaMeshes.find(m.key); prev != m_arenaMeshes.end())
+            {
+                m_vbAlloc.deferFree(prev->second.vbOffset, prev->second.vbCount, m_arenaFrame);
+                m_ibAlloc.deferFree(prev->second.ibOffset, prev->second.ibCount, m_arenaFrame);
+                m_arenaMeshes.erase(prev);
+            }
+            std::vector<uint32_t> *prefixPtr = (vertCount <= 256u) ? &m_arenaTmpPrefix : nullptr;
+            float aabbMin[3]{}, aabbMax[3]{}, sphere[4]{};
+            render::buildWorldStripIndices(m.bytes.data(), vertCount, m_arenaTmpIndices, prefixPtr, aabbMin, aabbMax,
+                                           sphere);
+
+            ArenaMesh am;
+            std::memcpy(am.aabbMin, aabbMin, sizeof(aabbMin));
+            std::memcpy(am.aabbMax, aabbMax, sizeof(aabbMax));
+            std::memcpy(am.boundingSphere, sphere, sizeof(sphere));
+            am.minVertAlpha = m.minVertAlpha;
+            if (prefixPtr)
+                am.prefixCounts = *prefixPtr;
+
+            if (m_arenaTmpIndices.empty())
+            {
+                m_arenaMeshes.emplace(m.key, std::move(am));
+                return;
+            }
+
+            const uint32_t ibCount = static_cast<uint32_t>(m_arenaTmpIndices.size());
+            uint32_t vbOffset = 0u;
+            if (!m_vbAlloc.allocate(vertCount, vbOffset))
+            {
+                if (!growArenaBuffer(m_worldVb, m_worldVbCapVerts, m_vbAlloc, vertCount, 32u,
+                                     rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, kMaxWorldVbVerts,
+                                     "world arena vb") ||
+                    !m_vbAlloc.allocate(vertCount, vbOffset))
+                {
+                    std::fprintf(stderr, "[gs-hw] world arena VB full (need %u verts, cap %u)\n", vertCount,
+                                 m_worldVbCapVerts);
+                    return;
+                }
+            }
+
+            uint32_t ibOffset = 0u;
+            if (!m_ibAlloc.allocate(ibCount, ibOffset))
+            {
+                if (!growArenaBuffer(m_worldIb, m_worldIbCapIndices, m_ibAlloc, ibCount, sizeof(uint32_t),
+                                     rhi::BufferUsage::Index | rhi::BufferUsage::Storage, kMaxWorldIbIndices,
+                                     "world arena ib") ||
+                    !m_ibAlloc.allocate(ibCount, ibOffset))
+                {
+                    m_vbAlloc.deferFree(vbOffset, vertCount, m_arenaFrame);
+                    std::fprintf(stderr, "[gs-hw] world arena IB full (need %u indices, cap %u)\n", ibCount,
+                                 m_worldIbCapIndices);
+                    return;
+                }
+            }
+
+            m_dev.updateBufferRegion(*m_worldVb, size_t(vbOffset) * 32u, m.bytes.data(), size_t(vertCount) * 32u);
+            m_dev.updateBufferRegion(*m_worldIb, size_t(ibOffset) * sizeof(uint32_t), m_arenaTmpIndices.data(),
+                                     size_t(ibCount) * sizeof(uint32_t));
+            am.vbOffset = vbOffset;
+            am.vbCount = vertCount;
+            am.ibOffset = ibOffset;
+            am.ibCount = ibCount;
+            m_arenaMeshes.emplace(m.key, std::move(am));
+        }
+
+        uint32_t ensureBindlessSlot(TexEntry &entry)
+        {
+            if (entry.bindlessSlot != 0u)
+                return entry.bindlessSlot;
+            if (!m_gpuWorldReady || !entry.tex)
+                return 0u;
+            const rhi::TextureDesc &td = entry.tex->desc();
+            if ((td.usage & (rhi::UsageRenderTarget | rhi::UsageDepth)) != 0u || td.samples > 1u)
+                return 0u;
+            entry.bindlessSlot = m_dev.registerBindlessTexture(entry.tex.get(), nullptr);
+            return entry.bindlessSlot;
+        }
+
+        uint32_t resolveBindlessTexSlot(uint64_t texKey)
+        {
+            if (!m_gpuWorldReady)
+                return 0u;
+            if (const TexSlot *ts = execCache() ? m_texCache.find(texKey) : nullptr)
+            {
+                if (ts->bindlessSlot != 0u)
+                    return ts->bindlessSlot;
+            }
+            auto it = m_textures.find(texKey);
+            if (it == m_textures.end() || !it->second.tex)
+                return 0u;
+            const uint32_t slot = ensureBindlessSlot(it->second);
+            if (slot != 0u && execCache())
+                m_texCache.put({texKey, it->second.tex.get(), it->second.minAlpha, it->second.stochastic, true, slot});
+            return slot;
+        }
+
+        bool m_gpuWorldReady = false;
+        std::unique_ptr<rhi::Buffer> m_worldVb, m_worldIb, m_chunkIdVb, m_chunkMetaBuf, m_chunkConstBuf;
+        uint32_t m_worldVbCapVerts = 0, m_worldIbCapIndices = 0, m_chunkCap = 0;
+        render::ArenaFreeList m_vbAlloc, m_ibAlloc;
+        uint64_t m_arenaFrame = 0;
+        std::unordered_map<uint64_t, ArenaMesh> m_arenaMeshes;
+        std::unique_ptr<rhi::Sampler> m_linearClampRepeat, m_linearRepeatClamp;
+        std::vector<uint32_t> m_arenaTmpIndices, m_arenaTmpPrefix;
         std::unique_ptr<rhi::Texture> m_display, m_feedback;
         std::unordered_map<uint32_t, HudLayer> m_hud; // [gta-recomp] native HUD layer per frame buffer
         // [gta-recomp] Per frame buffer, the shape (wide or 4:3) of the frame that last drew into it; a plain copy carries
@@ -6173,6 +6496,7 @@ namespace
             g.members = 1;
             g.key = draw.meshKey;
             g.stride = draw.vertexStride;
+            g.kind = draw.kind;
             g.mesh = UINT32_MAX;
             if (draw.transient)
             {
@@ -6202,7 +6526,8 @@ namespace
                 }
             }
             else
-                useMesh(f, draw.meshKey, draw.vertexStride, static_cast<const uint8_t *>(draw.vertices), draw.vertexCount, UINT32_MAX, &nd);
+                useMesh(f, draw.meshKey, draw.vertexStride, draw.kind, static_cast<const uint8_t *>(draw.vertices),
+                        draw.vertexCount, UINT32_MAX, &nd);
             g.cmd = static_cast<uint32_t>(f.cmds.size());
             f.cmds.push_back({CmdType::NativeDraw, static_cast<uint32_t>(f.nativeDraws.size())});
             f.nativeDraws.push_back(nd);
@@ -6232,7 +6557,7 @@ namespace
             Frame *frame = nullptr;
             uint32_t cmd = 0;             // the group's NativeDraw in frame->cmds
             uint32_t mesh = UINT32_MAX;   // its MeshCreate in frame->meshes (cached meshes: filled when finished)
-            uint32_t members = 0, stride = 0;
+            uint32_t members = 0, stride = 0, kind = 0;
             uint64_t key = 0;             // one member: its mesh key; more: theirs mixed
             bool deferred = false;        // [gta-recomp] vertices stay in NativeSlot until cache miss in finishNativeGroup
             std::vector<NativeGroupPart> parts;
@@ -6317,8 +6642,8 @@ namespace
         }
 
         // a mesh used by a draw: cached, or created ahead of it
-        void useMesh(Frame &f, uint64_t key, uint32_t stride, const uint8_t *bytes, uint32_t count, uint32_t slot = UINT32_MAX,
-                     NativeDrawCmd *nd = nullptr, std::vector<uint8_t> *moveBytes = nullptr)
+        void useMesh(Frame &f, uint64_t key, uint32_t stride, uint32_t kind, const uint8_t *bytes, uint32_t count,
+                     uint32_t slot = UINT32_MAX, NativeDrawCmd *nd = nullptr, std::vector<uint8_t> *moveBytes = nullptr)
         {
             auto lru = m_meshLru.find(key);
             if (lru != m_meshLru.end())
@@ -6333,6 +6658,7 @@ namespace
             mc.key = key;
             mc.stride = stride;
             mc.count = count;
+            mc.kind = kind;
             if (moveBytes)
                 mc.bytes = std::move(*moveBytes);
             else
@@ -6459,8 +6785,8 @@ namespace
                     else
                         f.cmds.insert(f.cmds.begin() + g.cmd, {CmdType::MeshCreate, slot});
                     f.meshes.emplace_back();
-                    useMesh(f, g.key, g.stride, g.bytes.data(), static_cast<uint32_t>(g.bytes.size() / g.stride), slot, nullptr,
-                            &g.bytes);
+                    useMesh(f, g.key, g.stride, g.kind, g.bytes.data(), static_cast<uint32_t>(g.bytes.size() / g.stride), slot,
+                            nullptr, &g.bytes);
                 }
             }
             else if (g.mesh != UINT32_MAX)
@@ -6492,8 +6818,8 @@ namespace
                 }
                 else
                 {
-                    useMesh(f, g.key, g.stride, g.bytes.data(), static_cast<uint32_t>(g.bytes.size() / g.stride), g.mesh, nullptr,
-                            &g.bytes);
+                    useMesh(f, g.key, g.stride, g.kind, g.bytes.data(), static_cast<uint32_t>(g.bytes.size() / g.stride),
+                            g.mesh, nullptr, &g.bytes);
                 }
             }
             g.frame = nullptr;

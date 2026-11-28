@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "render/gs_shaders.h"
+#include "render/world_gpu_types.h"
 #include "rhi/rhi.h"
 #include "runtime/gs/gs_cpu_backend.h"
 
@@ -243,11 +244,139 @@ namespace vcs
         }
 
         int checkGpuM2Rhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
+        int checkWorldArenaRhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
+
+        int checkWorldArenaTypes()
+        {
+            int fails = 0;
+            static_assert(sizeof(render::GpuChunkMeta) == 64u && alignof(render::GpuChunkMeta) == 16u);
+            static_assert(sizeof(render::GpuWorldConstants) == 384u && alignof(render::GpuWorldConstants) == 16u);
+
+            // 1. ArenaFreeList: out-of-order deferFree, 3-frame reclaim boundary, left/right coalescing, growCapacity.
+            {
+                render::ArenaFreeList fl;
+                fl.init(100u);
+                uint32_t offA = 999u, offB = 999u, offC = 999u, offZ = 999u;
+                bool flOk = fl.capacity() == 100u && fl.freeBlocks() == 1u && fl.pendingCount() == 0u &&
+                            fl.allocatedCount() == 0u && fl.trailingFreeCount() == 100u;
+                flOk = fl.allocate(0u, offZ) && offZ == 0u && flOk;
+                flOk = fl.allocate(30u, offA) && offA == 0u && flOk;
+                flOk = fl.allocate(20u, offB) && offB == 30u && flOk;
+                flOk = fl.allocate(50u, offC) && offC == 50u && flOk;
+                flOk = fl.freeBlocks() == 0u && fl.allocatedCount() == 100u && !fl.allocate(1u, offZ) && flOk;
+
+                // Out-of-order deferFree: frame 2 before frame 1
+                fl.deferFree(offB, 20u, 2u);
+                fl.deferFree(offA, 30u, 1u);
+                flOk = fl.pendingCount() == 2u && fl.freeBlocks() == 0u && flOk;
+
+                // At serial 3 with default deferFrames=3: neither frame 1 (age 2) nor frame 2 (age 1) is ready
+                fl.reclaim(3u);
+                flOk = fl.pendingCount() == 2u && fl.freeBlocks() == 0u && flOk;
+                // At serial 4: only frame 1 (age 3) is reclaimed
+                fl.reclaim(4u);
+                flOk = fl.pendingCount() == 1u && fl.freeBlocks() == 1u && fl.allocatedCount() == 70u &&
+                       fl.blocks()[0].offset == 0u && fl.blocks()[0].count == 30u && flOk;
+                // At serial 5: frame 2 (age 3) is reclaimed and coalesces [0,30) + [30,50) -> [0,50)
+                fl.reclaim(5u);
+                flOk = fl.pendingCount() == 0u && fl.freeBlocks() == 1u && fl.allocatedCount() == 50u &&
+                       fl.blocks()[0].offset == 0u && fl.blocks()[0].count == 50u && flOk;
+
+                // Free trailing [50, 100) and reclaim -> full coalesced {0, 100}, then growCapacity(200) -> {0, 200}
+                fl.deferFree(offC, 50u, 5u);
+                fl.reclaim(8u);
+                flOk = fl.pendingCount() == 0u && fl.freeBlocks() == 1u && fl.allocatedCount() == 0u &&
+                       fl.blocks()[0].offset == 0u && fl.blocks()[0].count == 100u && flOk;
+                fl.growCapacity(200u);
+                flOk = fl.capacity() == 200u && fl.freeBlocks() == 1u && fl.allocatedCount() == 0u &&
+                       fl.blocks()[0].offset == 0u && fl.blocks()[0].count == 200u && flOk;
+
+                // 3-way coalescing (left + middle + right) and explicit deferFrames=2 boundary check
+                render::ArenaFreeList fl3;
+                fl3.init(100u);
+                uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+                flOk = fl3.allocate(25u, b0) && fl3.allocate(25u, b1) && fl3.allocate(25u, b2) &&
+                       fl3.allocate(25u, b3) && flOk;
+                fl3.deferFree(b0, 25u, 1u);
+                fl3.deferFree(b2, 25u, 2u);
+                fl3.reclaim(3u, 2u); // frees frame 1 only
+                flOk = fl3.pendingCount() == 1u && fl3.freeBlocks() == 1u && flOk;
+                fl3.reclaim(5u, 2u); // frees frame 2 -> two separate blocks [0,25) and [50,75)
+                flOk = fl3.pendingCount() == 0u && fl3.freeBlocks() == 2u && flOk;
+                fl3.deferFree(b1, 25u, 5u);
+                fl3.reclaim(8u); // merges [0,25) + [25,50) + [50,75) -> single [0,75)
+                flOk = fl3.freeBlocks() == 1u && fl3.blocks()[0].offset == 0u && fl3.blocks()[0].count == 75u && flOk;
+
+                std::fprintf(stderr, "[selftest] %s world arena free-list (coalesce+defer+grow)\n",
+                             flOk ? "ok  " : "FAIL");
+                if (!flOk)
+                    ++fails;
+            }
+
+            // 2. buildWorldStripIndices: degenerate strip restart filtering, prefixCounts, AABB, boundingSphere.
+            {
+                struct WorldVert
+                {
+                    float x, y, z;
+                    float u, v, q;
+                    uint32_t col;
+                    uint32_t pad;
+                };
+                static_assert(sizeof(WorldVert) == 32u);
+
+                const WorldVert stripA[6] = {
+                    {-2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0u},
+                    { 2.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0u},
+                    { 0.0f, 4.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0xFFFFFFFFu, 0u},
+                    { 0.0f, 4.0f, 0.0f, 0.5f, 1.0f, 1.0f, 0xFFFFFFFFu, 0u}, // v3 == v2 degenerate join
+                    { 2.0f, 4.0f, 6.0f, 1.0f, 1.0f, 1.0f, 0xFFFFFFFFu, 0u},
+                    {-2.0f, 0.0f, 6.0f, 0.0f, 0.0f, 1.0f, 0xFFFFFFFFu, 0u},
+                };
+                std::vector<uint32_t> idx, prefix;
+                float aabbMin[3]{}, aabbMax[3]{}, sphere[4]{};
+                render::buildWorldStripIndices(stripA, 6u, idx, &prefix, aabbMin, aabbMax, sphere);
+
+                const std::vector<uint32_t> wantIdxA = {0u, 1u, 2u, 4u, 3u, 5u};
+                const std::vector<uint32_t> wantPreA = {0u, 0u, 0u, 3u, 3u, 3u, 6u};
+                const float wantR = std::sqrt(17.0f);
+                bool stripOk = (idx == wantIdxA) && (prefix == wantPreA) &&
+                               std::fabs(aabbMin[0] + 2.0f) < 1e-5f && std::fabs(aabbMin[1] - 0.0f) < 1e-5f &&
+                               std::fabs(aabbMin[2] - 0.0f) < 1e-5f &&
+                               std::fabs(aabbMax[0] - 2.0f) < 1e-5f && std::fabs(aabbMax[1] - 4.0f) < 1e-5f &&
+                               std::fabs(aabbMax[2] - 6.0f) < 1e-5f &&
+                               std::fabs(sphere[0] - 0.0f) < 1e-5f && std::fabs(sphere[1] - 2.0f) < 1e-5f &&
+                               std::fabs(sphere[2] - 3.0f) < 1e-5f && std::fabs(sphere[3] - wantR) < 1e-4f;
+
+                // Also verify v3 == v4 degenerate join and empty input
+                const WorldVert stripB[6] = {
+                    {0.0f, 0.0f, 0.0f, 0, 0, 1, 0, 0},
+                    {1.0f, 0.0f, 0.0f, 0, 0, 1, 0, 0},
+                    {0.0f, 1.0f, 0.0f, 0, 0, 1, 0, 0},
+                    {1.0f, 1.0f, 0.0f, 0, 0, 1, 0, 0},
+                    {1.0f, 1.0f, 0.0f, 0, 0, 1, 0, 0}, // v4 == v3
+                    {2.0f, 2.0f, 0.0f, 0, 0, 1, 0, 0},
+                };
+                render::buildWorldStripIndices(stripB, 6u, idx, &prefix, aabbMin, aabbMax, sphere);
+                const std::vector<uint32_t> wantIdxB = {0u, 1u, 2u, 2u, 1u, 3u};
+                const std::vector<uint32_t> wantPreB = {0u, 0u, 0u, 3u, 6u, 6u, 6u};
+                stripOk = stripOk && (idx == wantIdxB) && (prefix == wantPreB);
+
+                render::buildWorldStripIndices(nullptr, 0u, idx, &prefix, aabbMin, aabbMax, sphere);
+                stripOk = stripOk && idx.empty() && prefix == std::vector<uint32_t>{0u} &&
+                          sphere[0] == 0.0f && sphere[1] == 0.0f && sphere[2] == 0.0f && sphere[3] == 0.0f;
+
+                std::fprintf(stderr, "[selftest] %s world strip expansion (degen+prefix+bounds)\n",
+                             stripOk ? "ok  " : "FAIL");
+                if (!stripOk)
+                    ++fails;
+            }
+            return fails;
+        }
 
         // Headless GPU smoke test for compute -> storage texture & UAV barrier -> indirect indexed draw with bindless sampling.
         int checkGpuComputeIndirect()
         {
-            int fails = 0;
+            int fails = checkWorldArenaTypes();
             const char *rhiDebugEnv = std::getenv("PS2X_RHI_DEBUG");
             const bool rhiDebug = rhiDebugEnv && *rhiDebugEnv && *rhiDebugEnv != '0';
             for (rhi::Backend bk : {rhi::Backend::D3D12, rhi::Backend::Vulkan})
@@ -400,7 +529,10 @@ namespace vcs
                 dev->unregisterBindlessTexture(slot);
                 dev->unregisterBindlessTexture(slot);
                 if (ok)
+                {
                     fails += checkGpuM2Rhi(*dev, bk, *gp);
+                    fails += checkWorldArenaRhi(*dev, bk, *gp);
+                }
                 else
                     ++fails;
             }
@@ -586,6 +718,173 @@ namespace vcs
                              rhi::backendName(bk));
             dev.unregisterBindlessTexture(whiteSlot);
             dev.unregisterBindlessTexture(splitSlot);
+            return ok ? 0 : 1;
+        }
+
+        // Task 3 RHI integration check: WorldArena megabuffer creation, GpuChunkMeta / GpuWorldConstants storage
+        // buffers, x2 arena growth via copyBuffer, lazy bindless registration/unregistration, and 32-bit IB draw.
+        int checkWorldArenaRhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp)
+        {
+            struct V
+            {
+                float x, y, u, v;
+            };
+            struct Meta
+            {
+                float r, g, b, a;
+                uint32_t texIndex, pad0, pad1, pad2;
+            };
+            static_assert(sizeof(V) == 16u && sizeof(Meta) == 32u);
+
+            const V quad[4] = {{-1, -1, 0, 1}, {1, -1, 1, 1}, {1, 1, 1, 0}, {-1, 1, 0, 0}};
+            const uint32_t triIdx[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+            const uint32_t chunkIds[16] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u};
+            const uint8_t pxA[4] = {255u, 0u, 255u, 255u};
+            const uint8_t pxB[4] = {0u, 255u, 255u, 255u};
+
+            auto texA = dev.createTexture({1, 1, rhi::Format::RGBA8, rhi::UsageSampled, "wa texA"}, pxA, 4u);
+            auto texB = dev.createTexture({1, 1, rhi::Format::RGBA8, rhi::UsageSampled, "wa texB"}, pxB, 4u);
+            auto rt = dev.createTexture({64, 64, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "wa rt"});
+            auto samp0 = dev.createSampler({rhi::Filter::Nearest, rhi::Wrap::Clamp, rhi::Wrap::Clamp});
+            auto samp1 = dev.createSampler({rhi::Filter::Linear, rhi::Wrap::Clamp, rhi::Wrap::Clamp});
+            auto samp2 = dev.createSampler({rhi::Filter::Linear, rhi::Wrap::Repeat, rhi::Wrap::Repeat});
+
+            uint32_t vbCapVerts = 64u;
+            uint32_t ibCapIndices = 16u;
+            render::ArenaFreeList vbAlloc, ibAlloc;
+            vbAlloc.init(vbCapVerts);
+            ibAlloc.init(ibCapIndices);
+
+            auto worldVb = dev.createBuffer(
+                {size_t(vbCapVerts) * 32u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "wa vb"});
+            auto worldIb = dev.createBuffer(
+                {size_t(ibCapIndices) * sizeof(uint32_t), rhi::BufferUsage::Index | rhi::BufferUsage::Storage, false, "wa ib"});
+            auto chunkIdVb = dev.createBuffer({sizeof(chunkIds), rhi::BufferUsage::Vertex, false, "wa ids"}, chunkIds);
+            auto chunkMeta = dev.createBuffer(
+                {16u * sizeof(render::GpuChunkMeta), rhi::BufferUsage::Storage, false, "wa meta",
+                 sizeof(render::GpuChunkMeta)});
+            auto chunkConst = dev.createBuffer(
+                {16u * sizeof(render::GpuWorldConstants), rhi::BufferUsage::Storage, false, "wa const",
+                 sizeof(render::GpuWorldConstants)});
+            auto drawMeta = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "wa drawMeta", 32u});
+
+            if (!texA || !texB || !rt || !samp0 || !samp1 || !samp2 || !worldVb || !worldIb || !chunkIdVb ||
+                !chunkMeta || !chunkConst || !drawMeta)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu world-arena (%s) stage=create\n", rhi::backendName(bk));
+                return 1;
+            }
+
+            for (uint32_t s = 0u; s < 10u; ++s)
+                dev.setBindlessSampler(s, (s == 0u) ? samp0.get() : (s == 2u) ? samp2.get() : samp1.get());
+
+            const uint32_t slotA = dev.registerBindlessTexture(texA.get());
+            if (slotA == 0u)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu world-arena (%s) stage=bindlessA\n", rhi::backendName(bk));
+                for (uint32_t s = 0u; s < 10u; ++s)
+                    dev.setBindlessSampler(s, nullptr);
+                return 1;
+            }
+
+            // Ingest quad (4 * 16B = 64B = 2 * 32B slots) + 6 uint32 indices into initial arena buffers.
+            uint32_t vbOff0 = 0u, ibOff0 = 0u, vbOffFill = 0u, ibOffFill = 0u;
+            bool ok = vbAlloc.allocate(2u, vbOff0) && ibAlloc.allocate(6u, ibOff0) &&
+                      vbAlloc.allocate(60u, vbOffFill) && ibAlloc.allocate(8u, ibOffFill);
+            if (ok)
+            {
+                dev.updateBufferRegion(*worldVb, size_t(vbOff0) * 32u, quad, sizeof(quad));
+                dev.updateBufferRegion(*worldIb, size_t(ibOff0) * sizeof(uint32_t), triIdx, sizeof(triIdx));
+
+                render::GpuChunkMeta cm{};
+                cm.boundingSphere[3] = 1.0f;
+                cm.texSlot = slotA;
+                cm.samplerSlot = 0u;
+                cm.firstIndex = ibOff0;
+                cm.indexCount = 6u;
+                cm.baseVertex = static_cast<int32_t>(vbOff0);
+                cm.flags = 3u;
+                dev.updateBufferRegion(*chunkMeta, 0u, &cm, sizeof(cm));
+
+                render::GpuWorldConstants wc{};
+                wc.fogColor[0] = 255.0f;
+                dev.updateBufferRegion(*chunkConst, 0u, &wc, sizeof(wc));
+            }
+
+            // Force x2 growth via copyBuffer on both worldVb and worldIb and verify old data survives at vbOff0 / ibOff0.
+            uint32_t vbOff2 = 0u, ibOff2 = 0u;
+            if (ok && !vbAlloc.allocate(8u, vbOff2))
+            {
+                const uint32_t newCap = vbCapVerts * 2u;
+                auto newVb = dev.createBuffer(
+                    {size_t(newCap) * 32u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "wa vb grown"});
+                if (newVb)
+                {
+                    dev.copyBuffer(*newVb, 0u, *worldVb, 0u, size_t(vbCapVerts) * 32u);
+                    worldVb = std::move(newVb);
+                    vbCapVerts = newCap;
+                    vbAlloc.growCapacity(newCap);
+                    ok = vbAlloc.allocate(8u, vbOff2);
+                }
+                else
+                    ok = false;
+            }
+            if (ok && !ibAlloc.allocate(8u, ibOff2))
+            {
+                const uint32_t newCap = ibCapIndices * 2u;
+                auto newIb = dev.createBuffer(
+                    {size_t(newCap) * sizeof(uint32_t), rhi::BufferUsage::Index | rhi::BufferUsage::Storage, false,
+                     "wa ib grown"});
+                if (newIb)
+                {
+                    dev.copyBuffer(*newIb, 0u, *worldIb, 0u, size_t(ibCapIndices) * sizeof(uint32_t));
+                    worldIb = std::move(newIb);
+                    ibCapIndices = newCap;
+                    ibAlloc.growCapacity(newCap);
+                    ok = ibAlloc.allocate(8u, ibOff2);
+                }
+                else
+                    ok = false;
+            }
+
+            // Lazy bindless unregister -> register cycle
+            dev.unregisterBindlessTexture(slotA);
+            const uint32_t slotB = dev.registerBindlessTexture(texB.get());
+            ok = ok && (slotB > 0u);
+
+            std::vector<uint8_t> px(64u * 64u * 4u, 0u);
+            if (ok)
+            {
+                const Meta m{1.0f, 1.0f, 1.0f, 1.0f, slotB, 0u, 0u, 0u};
+                dev.updateBufferRegion(*drawMeta, 0u, &m, sizeof(m));
+
+                rhi::PassDesc pass{};
+                pass.color = rt.get();
+                pass.clearColor = true;
+                pass.clearRgba[3] = 0.0f;
+                pass.name = "world-arena-grow";
+                dev.beginPass(pass);
+                dev.setPipeline(gp);
+                dev.setVertexBufferSlot(0, worldVb.get(), vbOff0 * 32u, sizeof(V));
+                dev.setVertexBufferSlot(1, chunkIdVb.get(), 0u, 4u);
+                dev.setIndexBuffer(*worldIb, true);
+                dev.setGraphicsStorageBuffer(0, drawMeta.get());
+                dev.drawIndexedInstanced(6u, 1u, ibOff0, 0, 0u);
+                dev.endPass();
+
+                ok = dev.readTexture(*rt, 0u, 0u, 64u, 64u, px.data(), 64u * 4u);
+                const size_t off = (32u * 64u + 32u) * 4u;
+                ok = ok && px[off + 0] <= 2u && px[off + 1] >= 253u && px[off + 2] >= 253u && px[off + 3] >= 253u;
+            }
+
+            const size_t off = (32u * 64u + 32u) * 4u;
+            std::fprintf(stderr, "[selftest] %s gpu world-arena (%s): vbCap=%u ibCap=%u slotB=%u rgba=(%u,%u,%u,%u)\n",
+                         ok ? "ok  " : "FAIL", rhi::backendName(bk), vbCapVerts, ibCapIndices, slotB,
+                         px[off + 0], px[off + 1], px[off + 2], px[off + 3]);
+
+            dev.unregisterBindlessTexture(slotB);
+            for (uint32_t s = 0u; s < 10u; ++s)
+                dev.setBindlessSampler(s, nullptr);
             return ok ? 0 : 1;
         }
     }
