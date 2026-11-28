@@ -32,7 +32,7 @@ Graphics Set 0 uses `24` push descriptors; Compute Set 0 uses `24` push descript
 
 ---
 
-### Task 1: Extend Shader Build Toolchain (`tools/hlsl_spirv.py`, `src/render/CMakeLists.txt`, `gpu_selftest.hlsl`)
+### Task 1: Extend Shader Build Toolchain (`tools/hlsl_spirv.py`, `src/render/CMakeLists.txt`, `gpu_selftest.hlsl`) — DONE (`6c96b9e` -> `c56867c`, Reviewed & Approved)
 
 **Files:**
 - Modify: `D:/Games/vcs-agent/tools/hlsl_spirv.py:85-123`
@@ -41,7 +41,7 @@ Graphics Set 0 uses `24` push descriptors; Compute Set 0 uses `24` push descript
 - Modify: `D:/Games/vcs-agent/src/render/gs_shaders.h:10-31`
 - Modify: `D:/Games/vcs-agent/src/render/gs_shaders.cpp:100-191`
 
-- [ ] **Step 1: Add `--stage comp`, disjoint binding shifts, and `patch_nonuniform_indexing` to `D:/Games/vcs-agent/tools/hlsl_spirv.py`**
+- [x] **Step 1: Add `--stage comp`, disjoint binding shifts, and `patch_nonuniform_indexing` to `D:/Games/vcs-agent/tools/hlsl_spirv.py`**
 
 Add right after `patch_dual_source(words)` and update `main()`:
 
@@ -141,7 +141,7 @@ Update `main()` in `D:/Games/vcs-agent/tools/hlsl_spirv.py`:
             words = patch_nonuniform_indexing(patch_dual_source(words_of(f.read())))
 ```
 
-- [ ] **Step 2: Create `D:/Games/vcs-agent/src/render/shaders/gpu_selftest.hlsl`**
+- [x] **Step 2: Create `D:/Games/vcs-agent/src/render/shaders/gpu_selftest.hlsl`**
 
 ```hlsl
 struct SelfTestCmd {
@@ -226,7 +226,7 @@ float4 ps_selftest(VSOut i) : SV_Target0 {
 }
 ```
 
-- [ ] **Step 3: Update `D:/Games/vcs-agent/src/render/CMakeLists.txt`, `gs_shaders.h`, and `gs_shaders.cpp`**
+- [x] **Step 3: Update `D:/Games/vcs-agent/src/render/CMakeLists.txt`, `gs_shaders.h`, and `gs_shaders.cpp`**
 
 Read lines `1-50` of `D:/Games/vcs-agent/src/render/CMakeLists.txt` first? No, `1-98` was already read! Update `vcs_shader` in `src/render/CMakeLists.txt` cleanly so optional trailing `STAGE <comp|vert|frag>` and `SM <5_0|5_1>` work alongside existing positional define strings (`"SAMPLE_MODE=0"`):
 
@@ -295,7 +295,7 @@ vcs_shader(gpu_selftest.hlsl ps_selftest kGpuSelfTestPS STAGE frag SM 5_1)
 
 Add `gpuSelfTestCS`, `gpuSelfTestVS`, `gpuSelfTestPS` to `GsShaders` in `src/render/gs_shaders.h` and initialize them in `src/render/gs_shaders.cpp`.
 
-- [ ] **Step 4: Build shaders & verify compilation**
+- [x] **Step 4: Build shaders & verify compilation**
 
 Run: `python D:/Games/vcs-agent/tools/build.py --opt lto`
 Expected: `gpu_selftest` DXBC & SPIR-V headers compile cleanly with exit code `0`.
