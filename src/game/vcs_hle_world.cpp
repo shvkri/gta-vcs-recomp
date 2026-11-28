@@ -6,8 +6,8 @@
 // (vcs_vu_clipper.cpp) - let the VU1 run, and compare. Reports every 10 s on stderr.
 // Default (PS2X_HLE=0 turns it off): draw world packets natively instead (GS::submitNative, vertex program vs_world in
 // src/render/shaders/gs_draw.hlsl): the VU1 program is skipped; culled packets draw nothing; packets the VU would
-// clip go through the C++ clipper, whose GIF packets the GS gets as the VU's kicks (PS2X_HLE_CLIPPER=0: the VU1;
-// PS2X_HLE_CLIPPED=1: GPU clipping at the clip test's near / far planes - wrong in places, see drawNative).
+// clip go through GPU clipping at the clip test's near / far planes (PS2X_HLE_CLIPPER_REF=1 or PS2X_HLE_CLIPPED=0
+// routes them through the C++ clipper vcs_vu_clipper.cpp as a verification reference; PS2X_HLE_CLIPPER=0 uses VU1).
 #include "runtime/ps2_hle_survey.h"
 #include "runtime/ps2_vu1_tap.h"
 #include "vcs_vu_clipper.h"
@@ -2178,14 +2178,17 @@ namespace
             return true; // the VU program ends without drawing or touching VU memory the game reads
         }
         const bool clipped = (any & 0xFC0u) != 0u;
-        // Packets the VU would send through its clipper stay on the VU1 by default: GPU clipping drew some of them
-        // black (the poolside ground in GON_C3's cutscene, game-internals.md 6h); PS2X_HLE_CLIPPED=1 draws them
-        // natively (GPU-clipped at the clip test's near / far planes) for working on that.
-        static const bool clippedNative = [] {
-            const char *e = std::getenv("PS2X_HLE_CLIPPED");
-            return e && e[0] == '1';
+        // Clipped packets go through GPU clipping natively by default (gs_draw.hlsl: homogeneous clip space +
+        // SV_ClipDistance0 at the clip test's near / far planes). Set PS2X_HLE_CLIPPER_REF=1 (or PS2X_HLE_CLIPPED=0)
+        // to route them through the C++ clipper (vcs_vu_clipper.cpp) as a reference; PS2X_HLE_CLIPPER=0 runs VU1.
+        static const bool clipperRef = [] {
+            const char *r = std::getenv("PS2X_HLE_CLIPPER_REF");
+            if (r && r[0] == '1')
+                return true;
+            const char *c = std::getenv("PS2X_HLE_CLIPPED");
+            return c && c[0] == '0';
         }();
-        if (clipped && !clippedNative)
+        if (clipped && clipperRef)
         {
             // the VU's clipper in C++ (vcs_vu_clipper.cpp, checked bit-exact with PS2X_HLE_VERIFY): its GIF packets go to
             // the GS as the VU's XGKICKs would (PATH1); PS2X_HLE_CLIPPER=0 runs the VU1 instead

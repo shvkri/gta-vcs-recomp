@@ -46,11 +46,12 @@ struct VSIn
 struct VSOut
 {
     float4 pos : SV_Position;
-    noperspective float3 stq : TEXCOORD0;
-    noperspective float4 col : COLOR0;
+    float3 stq : TEXCOORD0;
+    float4 col : COLOR0;
     nointerpolation float4 colFlat : COLOR1; // the recorder gives flat primitives one colour on every vertex
-    noperspective float fog : TEXCOORD1;
-    noperspective float depth : TEXCOORD2;
+    float fog : TEXCOORD1;
+    float depth : TEXCOORD2;
+    float wClip : TEXCOORD3;         // screen-space linear weight for col / fog (avoids noperspective across pos.w <= 0)
     float2 clip : SV_ClipDistance0; // native draws: the PS2 clip test's near / far planes
 #if VCS_SPIRV
     [[vk::builtin("PointSize")]] float psize : PSIZE; // Vulkan points need one (D3D11's are always 1 pixel)
@@ -67,6 +68,7 @@ VSOut vs_main(VSIn i)
     o.col = i.col;
     o.colFlat = i.col;
     o.fog = i.fog;
+    o.wClip = 1.0;
     o.clip = float2(1.0, 1.0);
 #if VCS_SPIRV
     o.psize = 1.0;
@@ -87,23 +89,33 @@ cbuffer Native : register(b1)
 //   12-14 light direction rows (lanes = lights), 15-18 light colours * material, 19 ambient * material, 20 clamp,
 //   21.x material alpha
 
-// XYZF2 / STQ / clip planes from the GS window position S and the clip-test position C (shared by the native kinds)
+// Homogeneous clip-space position / STQ / clip planes from GS window position S and clip-test position C
+// (no pre-clip divide by S.w or non-linear trunc/min so GPU clipping across w <= 0 stays exact).
 void nativePosition(float4 S, float4 C, float3 st, inout VSOut o)
 {
-    const float q = 1.0 / S.w;
-    const float3 s = S.xyz * q;
-    // XYZF2 from FTOI4: X / Y in 12.4 fixed point, Z the integer part
-    const float2 xy = trunc(s.xy * 16.0) / 16.0 - nat[31].xy;
-    const float z = floor(trunc(s.z * 16.0) / 16.0);
-    const float depth = min(z * nat[31].z, 1.0);
-    const float2 p = (xy + rtOrigin.z) / targetRtFix.xy;
-    o.pos = float4((p.x * 2.0 - 1.0) * S.w, (1.0 - p.y * 2.0) * S.w, depth * S.w, S.w);
-    o.depth = depth;
+    const float2 off = rtOrigin.z - nat[31].xy;
+    const float2 invTarget = 2.0 / targetRtFix.xy;
+    const float cx = (S.x + off.x * S.w) * invTarget.x - S.w;
+    const float cy = S.w - (S.y + off.y * S.w) * invTarget.y;
+    const float cz = S.z * nat[31].z;
+    o.pos = float4(cx, cy, cz, S.w);
+    o.depth = S.w > 0.0 ? clamp(cz / S.w, 0.0, 1.0) : 1.0;
     o.clip = float2(C.z + C.w, C.w - C.z); // the PS2 clip test's near / far planes
-    o.stq = st * q;
+    o.stq = st; // un-divided; perspective-correct interpolation restores st across near-clipped edges
+    o.wClip = max(S.w, 1.0);
 #if VCS_SPIRV
     o.psize = 1.0;
 #endif
+}
+
+// PS2 GS interpolates Gouraud RGBA and fog linearly in screen space, not perspective-correctly. Weighting linear
+// varyings by wClip recovers exact screen-space interpolation for S.w >= 1 without triggering noperspective artifacts
+// across SV_ClipDistance0 when S.w <= 0.
+void nativeShade(float4 col, float fog, inout VSOut o)
+{
+    o.col = col * o.wClip;
+    o.colFlat = col;
+    o.fog = fog * o.wClip;
 }
 
 float nativeFog(float4 fog, float w)
@@ -129,9 +141,7 @@ VSOut vs_world(WorldIn i)
     const float4 C = nat[11] * i.pos.x + nat[12] * i.pos.y + nat[13] * i.pos.z + nat[14];
     nativePosition(S, C, nat[4].xyz * i.uv.x + nat[5].xyz * i.uv.y + nat[6].xyz * i.uv.z, o);
     const float4 c = float4(i.col & 0xFF, (i.col >> 8) & 0xFF, (i.col >> 16) & 0xFF, i.col >> 24);
-    o.col = trunc(min(nat[8] + nat[7] * c, nat[9])) / 255.0;
-    o.colFlat = o.col;
-    o.fog = nativeFog(nat[10], S.w);
+    nativeShade(trunc(min(nat[8] + nat[7] * c, nat[9])) / 255.0, nativeFog(nat[10], S.w), o);
     return o;
 }
 
@@ -152,9 +162,7 @@ VSOut litVertex(LitIn i, float4 m[4], float4 c4[4], float4 l[3])
     nativePosition(S, C, nat[4].xyz * i.uv.x + nat[5].xyz * i.uv.y + nat[6].xyz * i.uv.z, o);
     const float4 d = max(l[0] * i.nrm.x + l[1] * i.nrm.y + l[2] * i.nrm.z, 0.0);
     const float4 c = trunc(min(nat[20], nat[15] * d.x + nat[16] * d.y + nat[17] * d.z + nat[18] * d.w + nat[19]));
-    o.col = float4(c.rgb, nat[21].x) / 255.0;
-    o.colFlat = o.col;
-    o.fog = nativeFog(nat[7], S.w);
+    nativeShade(float4(c.rgb, nat[21].x) / 255.0, nativeFog(nat[7], S.w), o);
     return o;
 }
 
@@ -446,7 +454,8 @@ PSOut ps_main(VSOut i)
 #if SHADER_DEPTH
     o.depth = i.depth;
 #endif
-    const float4 vc = floor((linearIipFgeAte.y == 1 ? i.col : i.colFlat) * 255.0 + 0.5);
+    const float invW = 1.0 / max(i.wClip, 1e-6);
+    const float4 vc = floor((linearIipFgeAte.y == 1 ? i.col * invW : i.colFlat) * 255.0 + 0.5);
     float4 c = vc;
 #if SAMPLE_MODE != 1
     if (tmeTfxTccFst.x == 1)
@@ -464,7 +473,7 @@ PSOut ps_main(VSOut i)
     c = clamp(floor(c), 0.0, 255.0);
     if (linearIipFgeAte.z == 1)
     {
-        const float f = floor(i.fog * 255.0 + 0.5);
+        const float f = floor(i.fog * invW * 255.0 + 0.5);
         c.rgb = floor((c.rgb * f + fogColor.rgb * (255.0 - f)) / 255.0);
     }
     bool passed = true;
