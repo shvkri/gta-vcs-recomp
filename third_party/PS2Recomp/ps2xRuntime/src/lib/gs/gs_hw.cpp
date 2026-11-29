@@ -3913,6 +3913,10 @@ namespace
                 return;
             }
 
+            // [gta-recomp] copyBuffer / updateBufferRegion implicitly end any active backend render pass; keep
+            // RhiExecutor::m_inPass synchronized so subsequent draws call beginPass() again instead of dropping.
+            endPass();
+
             const uint32_t ibCount = static_cast<uint32_t>(m_arenaTmpIndices.size());
             uint32_t vbOffset = 0u;
             if (!m_vbAlloc.allocate(vertCount, vbOffset))
