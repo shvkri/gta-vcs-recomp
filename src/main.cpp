@@ -1148,6 +1148,16 @@ int main(int argc, char *argv[])
                 ui::openSettingsMenu(args);
             reply("ok");
         });
+        // hiz [freeze|unfreeze|toggle] -> ok freeze=<0|1>: inspect GPU-driven Hi-Z culling while moving camera
+        ps2control::addCommand("hiz", [](const std::string &args, ps2control::Reply reply) {
+            if (args == "freeze")
+                gsHwSetHiZFreeze(true);
+            else if (args == "unfreeze")
+                gsHwSetHiZFreeze(false);
+            else if (args == "toggle")
+                gsHwSetHiZFreeze(!gsHwHiZFreeze());
+            reply(std::string("ok freeze=") + (gsHwHiZFreeze() ? "1" : "0"));
+        });
         vcs::configureWatch(runtime.memory().getRDRAM());
         vcs::runSelfTest(runtime);
         vcs::startWatchdog(runtime);

@@ -178,3 +178,6 @@ void gsHwSetDroplets(const GSHwDroplet *drops, uint32_t count);
 void gsHwSetStochastic(bool on);
 uint64_t gsHwStochasticDraws();
 uint64_t gsHwStochasticTextures();
+// [gta-recomp] Freeze Hi-Z visibility & culling camera snapshot to inspect culled world geometry while moving (M3).
+void gsHwSetHiZFreeze(bool on);
+bool gsHwHiZFreeze();

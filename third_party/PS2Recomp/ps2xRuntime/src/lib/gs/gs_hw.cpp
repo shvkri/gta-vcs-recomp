@@ -275,6 +275,13 @@ void gsHwSetStochastic(bool on) { g_stochastic.store(on, std::memory_order_relax
 uint64_t gsHwStochasticDraws() { return g_stochasticDraws.load(std::memory_order_relaxed); }
 uint64_t gsHwStochasticTextures() { return g_stochasticTextures.load(std::memory_order_relaxed); }
 
+static std::atomic<bool> g_hizFreeze{[] {
+    const char *e = std::getenv("PS2X_HIZ_FREEZE");
+    return e && *e == '1';
+}()};
+void gsHwSetHiZFreeze(bool on) { g_hizFreeze.store(on, std::memory_order_relaxed); }
+bool gsHwHiZFreeze() { return g_hizFreeze.load(std::memory_order_relaxed); }
+
 // [gta-recomp] PS2X_HW_ATE_PRUNE=0 disables proving alpha test (GEQUAL/GREATER) always passes to elide AFAIL 2nd-pass draws (#113).
 static bool atePrune()
 {
@@ -1510,11 +1517,26 @@ namespace
                 ++m_arenaFrame;
                 m_vbAlloc.reclaim(m_arenaFrame, 3u);
                 m_ibAlloc.reclaim(m_arenaFrame, 3u);
+                m_visAlloc.reclaim(m_arenaFrame, 3u);
+                reclaimRetiredResources();
                 m_frameChunkBase = 0u;
                 m_arenaBatchPreparedUntil = 0u;
                 m_preparedArenaCmds.clear();
                 m_preparedArenaCmds.resize(f.nativeDraws.size());
                 m_preparedArenaSubs.clear();
+                m_frameWorldConsts.clear();
+                m_frameHiZBuilt = false;
+                m_frameHiZDepth = nullptr;
+                const bool freezeReq = gsHwHiZFreeze();
+                if (!freezeReq)
+                {
+                    m_hizFrozenSnapValid = false;
+                    m_hizFreezeCollecting = false;
+                }
+                else if (!m_hizFrozenSnapValid)
+                {
+                    m_hizFreezeCollecting = true;
+                }
                 trimBindlessPool();
             }
             static const bool uploadLog = std::getenv("PS2X_HW_UPLOAD_LOG") != nullptr;
@@ -1819,6 +1841,8 @@ namespace
                         {
                             m_vbAlloc.deferFree(it->second.vbOffset, it->second.vbCount, m_arenaFrame);
                             m_ibAlloc.deferFree(it->second.ibOffset, it->second.ibCount, m_arenaFrame);
+                            if (it->second.visSlot != ~0u)
+                                m_visAlloc.deferFree(it->second.visSlot, 1u, m_arenaFrame);
                             m_arenaMeshes.erase(it);
                         }
                     }
@@ -1831,6 +1855,9 @@ namespace
                     const NativeDrawCmd &n = f.nativeDraws[c.index];
                     if (m_gpuWorldReady && !arenaFallback() && ci >= m_arenaBatchPreparedUntil)
                         prepareArenaBatch(f, ci);
+                    if (m_indirectWorldReady && !arenaFallback() && indirectEnabled() && !logDraws && !gpuTimingMarkers() &&
+                        tryExecuteIndirectWorldRun(f, ci, sources))
+                        break;
                     if (logDraws)
                         std::fprintf(stderr,
                                      "[draw] native kind=%u n=%u mesh=%016llx fbp=%u zbp=%u tme=%u tex=%016llx %ux%u lin=%u wrap=%u,%u ate=%u atst=%u aref=%u afail=%u abe=%u blend=%u%u%u%u tcc=%u fge=%u zmsk=%u\n",
@@ -1891,6 +1918,11 @@ namespace
             }
             sources.endFrame();
             endPass();
+            if (m_hizFreezeCollecting && m_frameHiZBuilt)
+            {
+                m_hizFrozenSnapValid = true;
+                m_hizFreezeCollecting = false;
+            }
             m_dev.popMarker();
             logArenaStatsIfEnabled();
         }
@@ -2249,6 +2281,11 @@ namespace
         void fill(rhi::Texture *color, rhi::Texture *depth, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::array<float, 4> rgba,
                   float depthValue)
         {
+            if (depth && depth == m_frameHiZDepth)
+            {
+                m_frameHiZBuilt = false;
+                m_frameHiZDepth = nullptr;
+            }
             rhi::Texture *target = color ? color : depth;
             bindPass(color, color ? nullptr : depth);
             const int tw = static_cast<int>(target->desc().width), th = static_cast<int>(target->desc().height);
@@ -2478,15 +2515,22 @@ namespace
             return forced == 1;
         }
 
+        static uint32_t drawPipelineKey(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite,
+                                        uint8_t mode, uint8_t sample, bool bindlessWorld, bool &outDual)
+        {
+            outDual = b.enable && (b.src == rhi::BlendFactor::Src1Alpha || b.src == rhi::BlendFactor::InvSrc1Alpha ||
+                                   b.dst == rhi::BlendFactor::Src1Alpha || b.dst == rhi::BlendFactor::InvSrc1Alpha);
+            return (b.enable ? 1u : 0u) | (static_cast<uint32_t>(b.src) << 1) | (static_cast<uint32_t>(b.dst) << 5) |
+                   (static_cast<uint32_t>(b.op) << 9) | (uint32_t(mask & 0xF) << 12) | ((depthTest ? 1u : 0u) << 16) |
+                   ((ztst & 3u) << 17) | ((zwrite ? 1u : 0u) << 19) | (uint32_t(mode & 7u) << 20) | ((outDual ? 1u : 0u) << 23) |
+                   (uint32_t(sample & 7u) << 24) | ((bindlessWorld ? 1u : 0u) << 27);
+        }
+
         rhi::Pipeline &drawPipeline(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite, uint8_t mode,
                                     uint8_t sample = 0, bool bindlessWorld = false)
         {
-            const bool dual = b.enable && (b.src == rhi::BlendFactor::Src1Alpha || b.src == rhi::BlendFactor::InvSrc1Alpha ||
-                                           b.dst == rhi::BlendFactor::Src1Alpha || b.dst == rhi::BlendFactor::InvSrc1Alpha);
-            const uint32_t key = (b.enable ? 1u : 0u) | (static_cast<uint32_t>(b.src) << 1) | (static_cast<uint32_t>(b.dst) << 5) |
-                                 (static_cast<uint32_t>(b.op) << 9) | (uint32_t(mask & 0xF) << 12) | ((depthTest ? 1u : 0u) << 16) |
-                                 ((ztst & 3u) << 17) | ((zwrite ? 1u : 0u) << 19) | (uint32_t(mode & 7u) << 20) | ((dual ? 1u : 0u) << 23) |
-                                 (uint32_t(sample & 7u) << 24) | ((bindlessWorld ? 1u : 0u) << 27);
+            bool dual = false;
+            const uint32_t key = drawPipelineKey(b, mask, depthTest, ztst, zwrite, mode, sample, bindlessWorld, dual);
             PipeSlot &ps = m_pipeCache[(key ^ (key >> 12)) & 255u];
             if (execCache() && ps.valid && ps.key == key)
                 return *ps.pipe;
@@ -3334,7 +3378,8 @@ namespace
             }
         }
 
-        void applyDrawScissor(const HwState &s, rhi::Texture *colorTarget, const Scale &targetScale, const LayerTarget *target)
+        void computeScissorRect(const HwState &s, rhi::Texture *colorTarget, const Scale &targetScale, const LayerTarget *target,
+                                int out[4]) const
         {
             const float o = pixelCentreOffset();
             const float sx = target ? target->scaleX : targetScale.x, sy = target ? target->scaleY : targetScale.y;
@@ -3348,7 +3393,17 @@ namespace
             auto edgeX = [&](float e) { return sq == 1.0f ? e : pv + (e + o - pv) * sq - o; };
             const int x0 = edge(edgeX(s.scx0 * scw - o), sx, ox, tw), x1 = std::max(x0, edge(edgeX((s.scx1 + 1.0f) * scw - o), sx, ox, tw));
             const int y0 = edge(s.scy0 - o, sy, oy, th), y1 = std::max(y0, edge(s.scy1 + 1.0f - o, sy, oy, th));
-            m_dev.setScissor(x0, y0, x1 - x0, y1 - y0);
+            out[0] = x0;
+            out[1] = y0;
+            out[2] = x1 - x0;
+            out[3] = y1 - y0;
+        }
+
+        void applyDrawScissor(const HwState &s, rhi::Texture *colorTarget, const Scale &targetScale, const LayerTarget *target)
+        {
+            int rect[4]{};
+            computeScissorRect(s, colorTarget, targetScale, target, rect);
+            m_dev.setScissor(rect[0], rect[1], rect[2], rect[3]);
         }
 
         struct TexDedupKey
@@ -3386,6 +3441,7 @@ namespace
             uint32_t vbCount = 0;
             uint32_t ibOffset = 0;
             uint32_t ibCount = 0;
+            uint32_t visSlot = ~0u;
             float aabbMin[3]{};
             float aabbMax[3]{};
             float boundingSphere[4]{};
@@ -3396,6 +3452,7 @@ namespace
         struct ArenaSubDraw
         {
             uint32_t chunkId = 0;
+            uint32_t visSlot = 0;
             GsBlend blend{};
             uint8_t mask = 0;
             bool depthOn = false;
@@ -3415,6 +3472,16 @@ namespace
         {
             static const bool off = std::getenv("PS2X_HW_ARENA_FALLBACK") && *std::getenv("PS2X_HW_ARENA_FALLBACK") == '1';
             return off;
+        }
+        static bool indirectEnabled()
+        {
+            static const bool on = !(std::getenv("PS2X_HW_INDIRECT") && *std::getenv("PS2X_HW_INDIRECT") == '0');
+            return on;
+        }
+        static bool gpuCullEnabled()
+        {
+            static const bool on = !(std::getenv("PS2X_GPU_CULL") && *std::getenv("PS2X_GPU_CULL") == '0');
+            return on;
         }
         static bool texDedupEnabled()
         {
@@ -3801,7 +3868,7 @@ namespace
                     fillWorldConstants(n, subC, wc);
                     m_batchMetaTmp.push_back(cm);
                     m_batchConstTmp.push_back(wc);
-                    m_preparedArenaSubs.push_back({chunkId, subB, subMask, depthOn, n.s.ztst, subZWrite});
+                    m_preparedArenaSubs.push_back({chunkId, am.visSlot, subB, subMask, depthOn, n.s.ztst, subZWrite});
                     ++pc.subCount;
                 };
 
@@ -3833,6 +3900,7 @@ namespace
                                              m_batchMetaTmp.data(), m_batchMetaTmp.size() * sizeof(render::GpuChunkMeta));
                     m_dev.updateBufferRegion(*m_chunkConstBuf, size_t(m_frameChunkBase) * sizeof(render::GpuWorldConstants),
                                              m_batchConstTmp.data(), m_batchConstTmp.size() * sizeof(render::GpuWorldConstants));
+                    m_frameWorldConsts.insert(m_frameWorldConsts.end(), m_batchConstTmp.begin(), m_batchConstTmp.end());
                     m_frameChunkBase = totalNeeded;
                 }
                 else
@@ -3884,6 +3952,510 @@ namespace
                 m_dev.drawIndexedInstanced(cmd.indexCount, 1u, cmd.firstIndex, cmd.baseVertex, sub.chunkId);
                 ++m_arenaDrawsExecuted;
             }
+        }
+
+        void retireResource(std::unique_ptr<rhi::Buffer> buf)
+        {
+            if (buf)
+                m_retiredResources.push_back({m_arenaFrame, std::move(buf), nullptr});
+        }
+
+        void retireResource(std::unique_ptr<rhi::Texture> tex)
+        {
+            if (tex)
+                m_retiredResources.push_back({m_arenaFrame, nullptr, std::move(tex)});
+        }
+
+        void reclaimRetiredResources()
+        {
+            std::erase_if(m_retiredResources, [&](const RetiredResource &r) {
+                return m_arenaFrame >= r.frame + 3u;
+            });
+        }
+
+        void clearComputeBindings()
+        {
+            for (uint32_t i = 0u; i < 4u; ++i)
+            {
+                m_dev.setStorageTexture(i, nullptr, 0u, true);
+                m_dev.setStorageTexture(i, nullptr, 0u, false);
+                m_dev.setStorageBuffer(i, nullptr, true);
+                m_dev.setStorageBuffer(i, nullptr, false);
+            }
+        }
+
+        bool ensureHiZTex(uint32_t w, uint32_t h)
+        {
+            if (m_hizTex && m_hizW == w && m_hizH == h)
+                return true;
+            retireResource(std::move(m_hizTex));
+            const uint32_t mips = render::calcMipLevels(w, h);
+            auto tex = m_dev.createTexture(
+                {w, h, rhi::Format::R32F, rhi::UsageSampled | rhi::UsageStorage, "world hiz", 1u, mips});
+            if (!tex)
+            {
+                m_hizW = m_hizH = m_hizMips = 0u;
+                return false;
+            }
+            m_hizTex = std::move(tex);
+            m_hizW = w;
+            m_hizH = h;
+            m_hizMips = mips;
+            return true;
+        }
+
+        bool ensureIndirectCandCapacity(uint32_t minCands)
+        {
+            if (minCands <= m_indirectCap && m_candBuf && m_indirectArgsBuf && m_visibleChunkIdsBuf && m_retryListBuf)
+                return true;
+            uint32_t newCap = std::max<uint32_t>(m_indirectCap ? m_indirectCap : 16384u, 16384u);
+            while (newCap < minCands)
+            {
+                if (newCap > UINT32_MAX / 2u)
+                    return false;
+                newCap *= 2u;
+            }
+            auto cand = m_dev.createBuffer({size_t(newCap) * sizeof(render::GpuCullCandidate), rhi::BufferUsage::Storage,
+                                            false, "world cull cands", sizeof(render::GpuCullCandidate)});
+            auto args = m_dev.createBuffer({size_t(newCap) * sizeof(render::GpuDrawIndexedArgs),
+                                            rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false,
+                                            "world indirect args", sizeof(render::GpuDrawIndexedArgs)});
+            auto vids = m_dev.createBuffer({size_t(newCap) * sizeof(uint32_t),
+                                            rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false,
+                                            "world visible ids", sizeof(uint32_t)});
+            auto retry = m_dev.createBuffer({size_t(newCap + 1u) * sizeof(uint32_t), rhi::BufferUsage::Storage, false,
+                                             "world cull retry", sizeof(uint32_t)});
+            if (!cand || !args || !vids || !retry)
+                return false;
+            retireResource(std::move(m_candBuf));
+            retireResource(std::move(m_indirectArgsBuf));
+            retireResource(std::move(m_visibleChunkIdsBuf));
+            retireResource(std::move(m_retryListBuf));
+            m_candBuf = std::move(cand);
+            m_indirectArgsBuf = std::move(args);
+            m_visibleChunkIdsBuf = std::move(vids);
+            m_retryListBuf = std::move(retry);
+            m_indirectCap = newCap;
+            return true;
+        }
+
+        bool ensureFrozenConstCapacity(uint32_t minChunks)
+        {
+            if (minChunks <= m_frozenConstCap && m_frozenConstBuf)
+                return true;
+            const uint32_t newCap = std::max(minChunks, m_chunkCap);
+            auto buf = m_dev.createBuffer({size_t(newCap) * sizeof(render::GpuWorldConstants), rhi::BufferUsage::Storage,
+                                           false, "world frozen consts", sizeof(render::GpuWorldConstants)});
+            if (!buf)
+                return false;
+            retireResource(std::move(m_frozenConstBuf));
+            m_frozenConstBuf = std::move(buf);
+            m_frozenConstCap = newCap;
+            return true;
+        }
+
+        bool buildHiZPyramid(rhi::Texture &depthTarget)
+        {
+            endPass();
+            const uint32_t w = depthTarget.desc().width, h = depthTarget.desc().height;
+            if (!w || !h || !ensureHiZTex(w, h))
+                return false;
+            clearComputeBindings();
+            const bool msaa = depthTarget.desc().samples > 1u;
+            m_dev.setStorageTexture(msaa ? 1u : 0u, &depthTarget, ~0u, true);
+            m_dev.setStorageTexture(0u, m_hizTex.get(), 0u, false);
+            render::GpuHiZParams hp{w, h, w, h};
+            m_dev.updateBuffer(*m_hizCb, &hp, sizeof(hp));
+            m_dev.setComputePipeline((msaa ? m_csHiZMip0Msaa : m_csHiZMip0).get());
+            m_dev.setComputeConstants(0u, m_hizCb.get());
+            m_dev.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+            m_dev.uavBarrier(nullptr, m_hizTex.get());
+            m_dev.setStorageTexture(0u, nullptr, 0u, true);
+            m_dev.setStorageTexture(1u, nullptr, 0u, true);
+
+            uint32_t mw = w, mh = h;
+            for (uint32_t m = 0u; m + 1u < m_hizMips; ++m)
+            {
+                const uint32_t nw = std::max(1u, mw >> 1u), nh = std::max(1u, mh >> 1u);
+                render::GpuHiZParams dhp{mw, mh, nw, nh};
+                m_dev.updateBuffer(*m_hizCb, &dhp, sizeof(dhp));
+                m_dev.setStorageTexture(0u, m_hizTex.get(), m, true);
+                m_dev.setStorageTexture(0u, m_hizTex.get(), m + 1u, false);
+                m_dev.setComputePipeline(m_csHiZDownsample.get());
+                m_dev.setComputeConstants(0u, m_hizCb.get());
+                m_dev.dispatch((nw + 7u) / 8u, (nh + 7u) / 8u, 1u);
+                m_dev.uavBarrier(nullptr, m_hizTex.get());
+                mw = nw;
+                mh = nh;
+            }
+            clearComputeBindings();
+            return true;
+        }
+
+        void dispatchUpdateVis(uint32_t totalCands, render::GpuCullParams &cp, uint32_t flags)
+        {
+            cp.counts[2] = flags;
+            m_dev.updateBuffer(*m_cullCb, &cp, sizeof(cp));
+            m_dev.setComputePipeline(m_csUpdateVis.get());
+            m_dev.setComputeConstants(0u, m_cullCb.get());
+            m_dev.setStorageTexture(0u, m_hizTex.get(), ~0u, true);
+            m_dev.setStorageBuffer(0u, m_chunkMetaBuf.get(), true);
+            m_dev.setStorageBuffer(1u, m_chunkConstBuf.get(), true);
+            m_dev.setStorageBuffer(2u, m_candBuf.get(), true);
+            m_dev.setStorageBuffer(3u, m_retryListBuf.get(), true);
+            m_dev.setStorageBuffer(0u, m_indirectArgsBuf.get(), false);
+            m_dev.setStorageBuffer(1u, m_bucketCountBuf.get(), false);
+            m_dev.setStorageBuffer(2u, m_visibleChunkIdsBuf.get(), false);
+            m_dev.setStorageBuffer(3u, m_visHistoryBuf.get(), false);
+            m_dev.dispatch((totalCands + 63u) / 64u, 1u, 1u);
+            m_dev.uavBarrier(m_visHistoryBuf.get());
+            clearComputeBindings();
+        }
+
+        struct IndirectBucket
+        {
+            uint32_t pipeKey = 0;
+            rhi::Pipeline *pipe = nullptr;
+            uint32_t count = 0;
+            uint32_t argBase = 0;
+        };
+
+        void drawIndirectBuckets(rhi::Texture *colorTarget, rhi::Texture *depthTarget, const int scissor[4],
+                                 const IndirectBucket *buckets, uint32_t bucketCount)
+        {
+            bindPass(colorTarget, depthTarget);
+            m_dev.setScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+            const uint64_t chunkMetaBytes = uint64_t(m_chunkCap) * sizeof(render::GpuChunkMeta);
+            const uint64_t chunkConstBytes = uint64_t(m_chunkCap) * sizeof(render::GpuWorldConstants);
+            for (uint32_t b = 0u; b < bucketCount; ++b)
+            {
+                if (!buckets[b].count || !buckets[b].pipe)
+                    continue;
+                m_dev.setPipeline(*buckets[b].pipe);
+                m_dev.setConstants(0u, *m_drawCb);
+                m_dev.setGraphicsStorageBuffer(0u, m_chunkMetaBuf.get(), 0u, chunkMetaBytes);
+                m_dev.setGraphicsStorageBuffer(1u, m_chunkConstBuf.get(), 0u, chunkConstBytes);
+                m_dev.setVertexBufferSlot(0u, m_worldVb.get(), 0u, 32u);
+                m_dev.setVertexBufferSlot(1u, m_visibleChunkIdsBuf.get(), 0u, sizeof(uint32_t));
+                m_dev.setIndexBuffer(*m_worldIb, true);
+                m_dev.drawIndexedIndirectCount(*m_indirectArgsBuf, uint64_t(buckets[b].argBase) * sizeof(render::GpuDrawIndexedArgs),
+                                               *m_bucketCountBuf, uint64_t(b) * sizeof(uint32_t), buckets[b].count,
+                                               sizeof(render::GpuDrawIndexedArgs));
+                ++m_indirectCalls;
+            }
+        }
+
+        bool tryExecuteIndirectWorldRun(const Frame &f, size_t &ci, DrawSources &sources)
+        {
+            if (ci >= m_arenaBatchPreparedUntil || f.cmds[ci].type != CmdType::NativeDraw)
+                return false;
+            const uint32_t startIdx = f.cmds[ci].index;
+            if (startIdx >= m_preparedArenaCmds.size())
+                return false;
+            const NativeDrawCmd &firstDraw = f.nativeDraws[startIdx];
+            const PreparedArenaCmd &firstPc = m_preparedArenaCmds[startIdx];
+            if (firstDraw.kind != GSNativeDraw::VcsWorld || firstDraw.transient || firstDraw.s.texIsRt ||
+                firstPc.subCount == 0u)
+                return false;
+
+            IndirectBucket buckets[kMaxIndirectBuckets]{};
+            uint32_t bucketCount = 0u;
+            rhi::Texture *batchColor = nullptr, *batchDepth = nullptr;
+            float batchW = 0.0f, batchH = 0.0f;
+            Scale batchScale;
+            int batchScissor[4]{};
+            bool haveTarget = false;
+            uint32_t activeCmds = 0u;
+            m_candTmp.clear();
+
+            size_t runEndCi = ci;
+            for (size_t k = ci; k < m_arenaBatchPreparedUntil; ++k)
+            {
+                if (f.cmds[k].type != CmdType::NativeDraw)
+                    break;
+                const uint32_t drawIdx = f.cmds[k].index;
+                if (drawIdx >= m_preparedArenaCmds.size())
+                    break;
+                const NativeDrawCmd &nk = f.nativeDraws[drawIdx];
+                const PreparedArenaCmd &pk = m_preparedArenaCmds[drawIdx];
+                if (nk.kind != GSNativeDraw::VcsWorld)
+                    break;
+                if (pk.skipDegenerate)
+                {
+                    runEndCi = k + 1u;
+                    continue;
+                }
+                if (nk.transient || nk.s.texIsRt || pk.subCount == 0u)
+                    break;
+
+                rhi::Texture *cTgt = nullptr, *dTgt = nullptr;
+                float tW = 0.0f, tH = 0.0f;
+                Scale tScale;
+                bindTargetForState(nk.s, nullptr, cTgt, dTgt, tW, tH, tScale);
+                if (!cTgt)
+                    break;
+                int sc[4]{};
+                computeScissorRect(nk.s, cTgt, tScale, nullptr, sc);
+                if (!haveTarget)
+                {
+                    batchColor = cTgt;
+                    batchDepth = dTgt;
+                    batchW = tW;
+                    batchH = tH;
+                    batchScale = tScale;
+                    std::memcpy(batchScissor, sc, sizeof(sc));
+                    haveTarget = true;
+                }
+                else if (cTgt != batchColor || dTgt != batchDepth ||
+                         std::memcmp(sc, batchScissor, sizeof(sc)) != 0 || tW != batchW || tH != batchH)
+                {
+                    break;
+                }
+
+                // Tentative bucket assignment across all sub-draws of command `k`; abort cleanly if > kMaxIndirectBuckets.
+                uint32_t tempCounts[kMaxIndirectBuckets]{};
+                for (uint32_t b = 0u; b < bucketCount; ++b)
+                    tempCounts[b] = buckets[b].count;
+                uint32_t tempNewBuckets = bucketCount;
+                uint32_t subBuckets[4]{};
+                bool fits = pk.subCount <= 4u;
+                if (fits)
+                {
+                    for (uint32_t si = 0u; si < pk.subCount; ++si)
+                    {
+                        const ArenaSubDraw &sub = m_preparedArenaSubs[pk.firstSub + si];
+                        bool dual = false;
+                        const uint32_t key =
+                            drawPipelineKey(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, 0, true, dual);
+                        uint32_t found = kMaxIndirectBuckets;
+                        for (uint32_t b = 0u; b < tempNewBuckets; ++b)
+                        {
+                            if (buckets[b].pipeKey == key)
+                            {
+                                found = b;
+                                break;
+                            }
+                        }
+                        if (found == kMaxIndirectBuckets)
+                        {
+                            if (tempNewBuckets >= kMaxIndirectBuckets)
+                            {
+                                fits = false;
+                                break;
+                            }
+                            found = tempNewBuckets++;
+                            buckets[found].pipeKey = key;
+                            buckets[found].pipe =
+                                &drawPipeline(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, 0, true);
+                            tempCounts[found] = 0u;
+                        }
+                        ++tempCounts[found];
+                        subBuckets[si] = found;
+                    }
+                }
+                if (!fits)
+                    break;
+
+                bucketCount = tempNewBuckets;
+                for (uint32_t b = 0u; b < bucketCount; ++b)
+                    buckets[b].count = tempCounts[b];
+                for (uint32_t si = 0u; si < pk.subCount; ++si)
+                {
+                    const ArenaSubDraw &sub = m_preparedArenaSubs[pk.firstSub + si];
+                    m_candTmp.push_back({sub.chunkId, sub.visSlot, subBuckets[si], 0u});
+                }
+                ++activeCmds;
+                runEndCi = k + 1u;
+            }
+
+            if (activeCmds < 4u || m_candTmp.size() < 4u)
+                return false;
+
+            const uint32_t totalCands = static_cast<uint32_t>(m_candTmp.size());
+            endPass();
+            if (!ensureIndirectCandCapacity(totalCands))
+                return false;
+
+            for (size_t k = ci; k < runEndCi; ++k)
+            {
+                const NativeDrawCmd &nk = f.nativeDraws[f.cmds[k].index];
+                hudSceneDraw(nk.s.fbp);
+                sources.nativeDraw(nk);
+            }
+
+            uint32_t argOffset = 0u;
+            render::GpuCullParams cp{};
+            for (uint32_t b = 0u; b < bucketCount; ++b)
+            {
+                buckets[b].argBase = argOffset;
+                cp.bucketArgBase[b] = argOffset;
+                argOffset += buckets[b].count;
+            }
+
+            const float pco = pixelCentreOffset();
+            const auto *lastDc = reinterpret_cast<const DrawConstants *>(m_drawCbLast.data);
+            if (!m_drawCbLast.valid || m_drawCbLast.size != sizeof(DrawConstants) ||
+                lastDc->targetRtFix[0] != batchW || lastDc->targetRtFix[1] != batchH || lastDc->rtOrigin[2] != pco)
+            {
+                DrawConstants dc{};
+                dc.targetRtFix[0] = batchW;
+                dc.targetRtFix[1] = batchH;
+                dc.rtOrigin[2] = pco;
+                updateConstants(*m_drawCb, &dc, sizeof(dc), m_drawCbLast, 0);
+            }
+
+            const bool enableHiZ = gpuCullEnabled() && batchDepth != nullptr;
+            const bool useFrozen = m_hizFrozenSnapValid && gsHwHiZFreeze() && enableHiZ;
+            const bool singlePassHiZ = !useFrozen && enableHiZ && m_frameHiZBuilt && batchDepth == m_frameHiZDepth;
+            const bool twoPassHiZ = !useFrozen && enableHiZ && !singlePassHiZ;
+            const bool hadHistBefore = m_hizEverValid;
+            const bool bypassHist = twoPassHiZ && !hadHistBefore;
+
+            const uint32_t hizTexW = batchDepth ? batchDepth->desc().width : 1u;
+            const uint32_t hizTexH = batchDepth ? batchDepth->desc().height : 1u;
+            const uint32_t hizMips = enableHiZ ? render::calcMipLevels(hizTexW, hizTexH) : 1u;
+            if (enableHiZ && !ensureHiZTex(hizTexW, hizTexH))
+                return false;
+
+            const uint32_t zeroCnt[kMaxIndirectBuckets]{};
+            const uint32_t zeroRetry = 0u;
+            m_dev.updateBufferRegion(*m_candBuf, 0u, m_candTmp.data(), totalCands * sizeof(render::GpuCullCandidate));
+            m_dev.updateBufferRegion(*m_bucketCountBuf, 0u, zeroCnt, size_t(bucketCount) * sizeof(uint32_t));
+            m_dev.updateBufferRegion(*m_retryListBuf, 0u, &zeroRetry, sizeof(zeroRetry));
+
+            rhi::Buffer *cullConstSrc = m_chunkConstBuf.get();
+            float cullTargetW = batchW, cullTargetH = batchH;
+            if (useFrozen)
+            {
+                uint32_t minCid = UINT32_MAX, maxCid = 0u;
+                for (const render::GpuCullCandidate &c : m_candTmp)
+                {
+                    minCid = std::min(minCid, c.chunkId);
+                    maxCid = std::max(maxCid, c.chunkId);
+                }
+                const uint32_t span = (maxCid >= minCid) ? (maxCid - minCid + 1u) : 0u;
+                if (span > 0u && ensureFrozenConstCapacity(maxCid + 1u))
+                {
+                    render::GpuWorldConstants deadWc{};
+                    deadWc.nat[14][3] = -1.0f; // C.z=0, C.w=-1 -> cNear<0 & cFar<0 -> frustum reject new chunks
+                    m_frozenBatchConstsTmp.assign(span, deadWc);
+                    for (const render::GpuCullCandidate &c : m_candTmp)
+                    {
+                        if (c.visSlot < m_frozenSlotHas.size() && m_frozenSlotHas[c.visSlot])
+                            m_frozenBatchConstsTmp[c.chunkId - minCid] = m_frozenSlotConsts[c.visSlot];
+                    }
+                    m_dev.updateBufferRegion(*m_frozenConstBuf, size_t(minCid) * sizeof(render::GpuWorldConstants),
+                                             m_frozenBatchConstsTmp.data(),
+                                             size_t(span) * sizeof(render::GpuWorldConstants));
+                    cullConstSrc = m_frozenConstBuf.get();
+                    cullTargetW = m_frozenTargetW;
+                    cullTargetH = m_frozenTargetH;
+                }
+            }
+
+            cp.screenParams[0] = cullTargetW;
+            cp.screenParams[1] = cullTargetH;
+            cp.screenParams[2] = pco;
+            cp.hizDims[0] = float(hizTexW);
+            cp.hizDims[1] = float(hizTexH);
+            cp.hizDims[2] = float(hizMips - 1u);
+            cp.hizDims[3] = 1e-4f;
+            cp.counts[0] = totalCands;
+            cp.counts[1] = m_indirectCap;
+            cp.counts[2] = (enableHiZ ? 1u : 0u) | (bypassHist ? 2u : 0u) | (useFrozen ? 4u : 0u) | (singlePassHiZ ? 8u : 0u);
+            cp.counts[3] = bucketCount;
+            m_dev.updateBuffer(*m_cullCb, &cp, sizeof(cp));
+
+            clearComputeBindings();
+            m_dev.setComputePipeline(m_csCullPass1.get());
+            m_dev.setComputeConstants(0u, m_cullCb.get());
+            m_dev.setStorageTexture(0u, m_hizTex.get(), ~0u, true);
+            m_dev.setStorageBuffer(0u, m_chunkMetaBuf.get(), true);
+            m_dev.setStorageBuffer(1u, cullConstSrc, true);
+            m_dev.setStorageBuffer(2u, m_candBuf.get(), true);
+            m_dev.setStorageBuffer(3u, m_visHistoryBuf.get(), true);
+            m_dev.setStorageBuffer(0u, m_indirectArgsBuf.get(), false);
+            m_dev.setStorageBuffer(1u, m_bucketCountBuf.get(), false);
+            m_dev.setStorageBuffer(2u, m_visibleChunkIdsBuf.get(), false);
+            m_dev.setStorageBuffer(3u, m_retryListBuf.get(), false);
+            m_dev.dispatch((totalCands + 63u) / 64u, 1u, 1u);
+            m_dev.uavBarrier(m_indirectArgsBuf.get());
+            m_dev.uavBarrier(m_bucketCountBuf.get());
+            m_dev.uavBarrier(m_visibleChunkIdsBuf.get());
+            if (twoPassHiZ && !bypassHist)
+                m_dev.uavBarrier(m_retryListBuf.get());
+            clearComputeBindings();
+
+            drawIndirectBuckets(batchColor, batchDepth, batchScissor, buckets, bucketCount);
+
+            if (twoPassHiZ && batchDepth && buildHiZPyramid(*batchDepth))
+            {
+                m_frameHiZBuilt = true;
+                m_frameHiZDepth = batchDepth;
+                m_hizEverValid = true;
+
+                if (hadHistBefore)
+                {
+                    m_dev.updateBufferRegion(*m_bucketCountBuf, 0u, zeroCnt, size_t(bucketCount) * sizeof(uint32_t));
+                    cp.counts[2] = 1u; // enableHiZ=1, bypassHist=0, singlePass=0
+                    m_dev.updateBuffer(*m_cullCb, &cp, sizeof(cp));
+                    m_dev.setComputePipeline(m_csCullPass2.get());
+                    m_dev.setComputeConstants(0u, m_cullCb.get());
+                    m_dev.setStorageTexture(0u, m_hizTex.get(), ~0u, true);
+                    m_dev.setStorageBuffer(0u, m_chunkMetaBuf.get(), true);
+                    m_dev.setStorageBuffer(1u, m_chunkConstBuf.get(), true);
+                    m_dev.setStorageBuffer(2u, m_candBuf.get(), true);
+                    m_dev.setStorageBuffer(3u, m_retryListBuf.get(), true);
+                    m_dev.setStorageBuffer(0u, m_indirectArgsBuf.get(), false);
+                    m_dev.setStorageBuffer(1u, m_bucketCountBuf.get(), false);
+                    m_dev.setStorageBuffer(2u, m_visibleChunkIdsBuf.get(), false);
+                    m_dev.setStorageBuffer(3u, m_visHistoryBuf.get(), false);
+                    m_dev.dispatch((totalCands + 63u) / 64u, 1u, 1u);
+                    m_dev.uavBarrier(m_indirectArgsBuf.get());
+                    m_dev.uavBarrier(m_bucketCountBuf.get());
+                    m_dev.uavBarrier(m_visibleChunkIdsBuf.get());
+                    m_dev.uavBarrier(m_visHistoryBuf.get());
+                    clearComputeBindings();
+                }
+
+                // Update persistent vis history for Pass 1 survivors (reads RW gVisHistory directly).
+                dispatchUpdateVis(totalCands, cp, 1u | (bypassHist ? 2u : 0u));
+
+                if (hadHistBefore)
+                    drawIndirectBuckets(batchColor, batchDepth, batchScissor, buckets, bucketCount);
+            }
+
+            if (m_hizFreezeCollecting && m_frameHiZBuilt)
+            {
+                if (singlePassHiZ)
+                {
+                    endPass();
+                    clearComputeBindings();
+                    dispatchUpdateVis(totalCands, cp, 1u | 2u); // bypassHist=1 to record singlePassHiZ vis into history
+                }
+                if (m_frozenSlotHas.size() < m_visCapSlots)
+                {
+                    m_frozenSlotHas.resize(m_visCapSlots, 0u);
+                    m_frozenSlotConsts.resize(m_visCapSlots);
+                }
+                for (const render::GpuCullCandidate &c : m_candTmp)
+                {
+                    if (c.visSlot < m_frozenSlotHas.size() && c.chunkId < m_frameWorldConsts.size())
+                    {
+                        m_frozenSlotConsts[c.visSlot] = m_frameWorldConsts[c.chunkId];
+                        m_frozenSlotHas[c.visSlot] = 1u;
+                    }
+                }
+                m_frozenTargetW = batchW;
+                m_frozenTargetH = batchH;
+            }
+
+            m_arenaDrawsExecuted += totalCands;
+            m_indirectSubs += totalCands;
+            ++m_indirectBatches;
+            resetExecStateCache();
+            ci = runEndCi - 1u;
+            return true;
         }
 
         void draw(const HwState &s, uint32_t first, uint32_t count, const NativeDrawCmd *native, const LayerTarget *layer = nullptr,
@@ -4162,8 +4734,62 @@ namespace
         static constexpr uint32_t kMaxWorldVbVerts = 8388608u;       // 256 MiB cap
         static constexpr uint32_t kInitialWorldIbIndices = 4194304u; // 16 MiB @ 4 B uint32 index
         static constexpr uint32_t kMaxWorldIbIndices = 33554432u;    // 128 MiB cap
+        static constexpr uint32_t kInitialVisSlots = 16384u;
+        static constexpr uint32_t kMaxVisSlots = 131072u;
+        static constexpr uint32_t kMaxIndirectBuckets = 8u;
 
     private:
+
+        void initIndirectAndHiZ()
+        {
+            const auto &caps = m_dev.capabilities();
+            if (!caps.compute || !caps.indirectCount)
+                return;
+            const render::GsShaders &sh = render::gsShaders(m_dev.backend());
+            if (!sh.hizMip0CS.data || !sh.hizMip0MsaaCS.data || !sh.hizDownsampleCS.data ||
+                !sh.gpuCullPass1CS.data || !sh.gpuCullPass2CS.data || !sh.gpuUpdateVisCS.data)
+                return;
+            m_csHiZMip0 = m_dev.createComputePipeline({sh.hizMip0CS, "gs hiz mip0"});
+            m_csHiZMip0Msaa = m_dev.createComputePipeline({sh.hizMip0MsaaCS, "gs hiz mip0 msaa"});
+            m_csHiZDownsample = m_dev.createComputePipeline({sh.hizDownsampleCS, "gs hiz downsample"});
+            m_csCullPass1 = m_dev.createComputePipeline({sh.gpuCullPass1CS, "gs gpu cull pass1"});
+            m_csCullPass2 = m_dev.createComputePipeline({sh.gpuCullPass2CS, "gs gpu cull pass2"});
+            m_csUpdateVis = m_dev.createComputePipeline({sh.gpuUpdateVisCS, "gs gpu update vis"});
+            m_hizCb = m_dev.createBuffer({sizeof(render::GpuHiZParams), rhi::BufferUsage::Constant, true, "gs hiz cb"});
+            m_cullCb = m_dev.createBuffer({sizeof(render::GpuCullParams), rhi::BufferUsage::Constant, true, "gs cull cb"});
+            m_bucketCountBuf = m_dev.createBuffer({size_t(kMaxIndirectBuckets) * sizeof(uint32_t),
+                                                   rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false,
+                                                   "world bucket counts", sizeof(uint32_t)});
+            std::vector<uint32_t> initVis(kInitialVisSlots, 1u);
+            m_visHistoryBuf = m_dev.createBuffer({initVis.size() * sizeof(uint32_t), rhi::BufferUsage::Storage, false,
+                                                  "world vis history", sizeof(uint32_t)},
+                                                 initVis.data());
+            if (m_visHistoryBuf)
+            {
+                m_visCapSlots = kInitialVisSlots;
+                m_visAlloc.init(kInitialVisSlots);
+            }
+            const bool pipesOk = m_csHiZMip0 && m_csHiZMip0Msaa && m_csHiZDownsample && m_csCullPass1 && m_csCullPass2 &&
+                                 m_csUpdateVis && m_hizCb && m_cullCb && m_bucketCountBuf && m_visHistoryBuf;
+            if (pipesOk && ensureIndirectCandCapacity(16384u))
+                m_indirectWorldReady = true;
+            else
+            {
+                m_csHiZMip0.reset();
+                m_csHiZMip0Msaa.reset();
+                m_csHiZDownsample.reset();
+                m_csCullPass1.reset();
+                m_csCullPass2.reset();
+                m_csUpdateVis.reset();
+                m_hizCb.reset();
+                m_cullCb.reset();
+                m_bucketCountBuf.reset();
+                m_visHistoryBuf.reset();
+                m_visCapSlots = 0u;
+                m_visAlloc.init(0u);
+                m_indirectWorldReady = false;
+            }
+        }
 
         void initWorldArena()
         {
@@ -4204,6 +4830,8 @@ namespace
                 for (uint32_t s = 0u; s < 10u; ++s)
                     m_dev.setBindlessSampler(s, bindlessSamplers[s]);
                 m_gpuWorldReady = true;
+                if (indirectEnabled())
+                    initIndirectAndHiZ();
             }
             else
             {
@@ -4293,6 +4921,8 @@ namespace
             {
                 m_vbAlloc.deferFree(prev->second.vbOffset, prev->second.vbCount, m_arenaFrame);
                 m_ibAlloc.deferFree(prev->second.ibOffset, prev->second.ibCount, m_arenaFrame);
+                if (prev->second.visSlot != ~0u)
+                    m_visAlloc.deferFree(prev->second.visSlot, 1u, m_arenaFrame);
                 m_arenaMeshes.erase(prev);
             }
             std::vector<uint32_t> *prefixPtr = (vertCount <= 256u) ? &m_arenaTmpPrefix : nullptr;
@@ -4349,6 +4979,25 @@ namespace
                 }
             }
 
+            uint32_t visSlot = ~0u;
+            if (m_indirectWorldReady)
+            {
+                if (!m_visAlloc.allocate(1u, visSlot))
+                {
+                    if (!growArenaBuffer(m_visHistoryBuf, m_visCapSlots, m_visAlloc, 1u, sizeof(uint32_t),
+                                         rhi::BufferUsage::Storage, kMaxVisSlots, "world vis history") ||
+                        !m_visAlloc.allocate(1u, visSlot))
+                    {
+                        m_vbAlloc.deferFree(vbOffset, vertCount, m_arenaFrame);
+                        m_ibAlloc.deferFree(ibOffset, ibCount, m_arenaFrame);
+                        std::fprintf(stderr, "[gs-hw] world vis slots full (cap %u)\n", m_visCapSlots);
+                        return;
+                    }
+                }
+                const uint32_t one = 1u;
+                m_dev.updateBufferRegion(*m_visHistoryBuf, size_t(visSlot) * sizeof(uint32_t), &one, sizeof(one));
+            }
+
             m_dev.updateBufferRegion(*m_worldVb, size_t(vbOffset) * 32u, m.bytes.data(), size_t(vertCount) * 32u);
             m_dev.updateBufferRegion(*m_worldIb, size_t(ibOffset) * sizeof(uint32_t), m_arenaTmpIndices.data(),
                                      size_t(ibCount) * sizeof(uint32_t));
@@ -4356,6 +5005,7 @@ namespace
             am.vbCount = vertCount;
             am.ibOffset = ibOffset;
             am.ibCount = ibCount;
+            am.visSlot = visSlot;
             m_arenaMeshes.emplace(m.key, std::move(am));
         }
 
@@ -4492,10 +5142,14 @@ namespace
             if (ps2x::hostNow() - since < std::chrono::seconds(5))
                 return;
             std::fprintf(stderr,
-                         "[world-arena] frames=%llu arenaDraws=%llu fallback=%llu(tr=%llu,rt=%llu,mesh=%llu,idx=%llu,tex=%llu,cap=%llu) "
+                         "[world-arena] frames=%llu arenaDraws=%llu indirectBatches=%llu indirectCalls=%llu indirectSubs=%llu "
+                         "fallback=%llu(tr=%llu,rt=%llu,mesh=%llu,idx=%llu,tex=%llu,cap=%llu) "
                          "frameChunks=%u chunksResident=%zu vb=%u/%u(%u%%) ib=%u/%u(%u%%) bindless=%u/%u texDedupHits=%llu\n",
                          static_cast<unsigned long long>(logFrames),
                          static_cast<unsigned long long>(m_arenaDrawsExecuted),
+                         static_cast<unsigned long long>(m_indirectBatches),
+                         static_cast<unsigned long long>(m_indirectCalls),
+                         static_cast<unsigned long long>(m_indirectSubs),
                          static_cast<unsigned long long>(m_arenaFallbackDraws),
                          static_cast<unsigned long long>(m_arenaFallbackByReason[1]),
                          static_cast<unsigned long long>(m_arenaFallbackByReason[2]),
@@ -4508,28 +5162,52 @@ namespace
                          m_ibAlloc.allocatedCount(), m_ibAlloc.capacity(), m_ibAlloc.utilizationPercent(),
                          m_activeBindlessCount, m_dev.capabilities().maxBindlessTextures,
                          static_cast<unsigned long long>(m_texDedupHits));
-            m_arenaDrawsExecuted = m_arenaFallbackDraws = logFrames = 0u;
+            m_arenaDrawsExecuted = m_indirectBatches = m_indirectCalls = m_indirectSubs = m_arenaFallbackDraws = logFrames = 0u;
             std::memset(m_arenaFallbackByReason, 0, sizeof(m_arenaFallbackByReason));
             since = ps2x::hostNow();
         }
 
+        struct RetiredResource
+        {
+            uint64_t frame = 0;
+            std::unique_ptr<rhi::Buffer> buf;
+            std::unique_ptr<rhi::Texture> tex;
+        };
+
         bool m_gpuWorldReady = false;
+        bool m_indirectWorldReady = false;
         std::unique_ptr<rhi::Buffer> m_worldVb, m_worldIb, m_chunkIdVb, m_chunkMetaBuf, m_chunkConstBuf;
         uint32_t m_worldVbCapVerts = 0, m_worldIbCapIndices = 0, m_chunkCap = 0;
         uint32_t m_activeBindlessCount = 0;
-        render::ArenaFreeList m_vbAlloc, m_ibAlloc;
+        render::ArenaFreeList m_vbAlloc, m_ibAlloc, m_visAlloc;
         uint64_t m_arenaFrame = 0;
         uint32_t m_frameChunkBase = 0;
         size_t m_arenaBatchPreparedUntil = 0;
-        uint64_t m_arenaDrawsExecuted = 0, m_arenaFallbackDraws = 0, m_texDedupHits = 0;
+        uint64_t m_arenaDrawsExecuted = 0, m_indirectBatches = 0, m_indirectCalls = 0, m_indirectSubs = 0;
+        uint64_t m_arenaFallbackDraws = 0, m_texDedupHits = 0;
         uint64_t m_arenaFallbackByReason[7]{};
         std::unordered_map<uint64_t, ArenaMesh> m_arenaMeshes;
         std::vector<render::GpuChunkMeta> m_batchMetaTmp;
-        std::vector<render::GpuWorldConstants> m_batchConstTmp;
+        std::vector<render::GpuWorldConstants> m_batchConstTmp, m_frameWorldConsts;
         std::vector<PreparedArenaCmd> m_preparedArenaCmds;
         std::vector<ArenaSubDraw> m_preparedArenaSubs;
         std::unique_ptr<rhi::Sampler> m_linearClampRepeat, m_linearRepeatClamp;
         std::vector<uint32_t> m_arenaTmpIndices, m_arenaTmpPrefix;
+        std::unique_ptr<rhi::ComputePipeline> m_csHiZMip0, m_csHiZMip0Msaa, m_csHiZDownsample;
+        std::unique_ptr<rhi::ComputePipeline> m_csCullPass1, m_csCullPass2, m_csUpdateVis;
+        std::unique_ptr<rhi::Texture> m_hizTex;
+        uint32_t m_hizW = 0, m_hizH = 0, m_hizMips = 0;
+        bool m_frameHiZBuilt = false, m_hizEverValid = false;
+        rhi::Texture *m_frameHiZDepth = nullptr;
+        std::unique_ptr<rhi::Buffer> m_hizCb, m_cullCb, m_candBuf, m_indirectArgsBuf, m_bucketCountBuf;
+        std::unique_ptr<rhi::Buffer> m_visibleChunkIdsBuf, m_retryListBuf, m_visHistoryBuf, m_frozenConstBuf;
+        uint32_t m_indirectCap = 0, m_visCapSlots = 0, m_frozenConstCap = 0;
+        std::vector<render::GpuCullCandidate> m_candTmp;
+        std::vector<render::GpuWorldConstants> m_frozenSlotConsts, m_frozenBatchConstsTmp;
+        std::vector<uint8_t> m_frozenSlotHas;
+        bool m_hizFreezeCollecting = false, m_hizFrozenSnapValid = false;
+        float m_frozenTargetW = 0.0f, m_frozenTargetH = 0.0f;
+        std::vector<RetiredResource> m_retiredResources;
         std::unique_ptr<rhi::Texture> m_display, m_feedback;
         std::unordered_map<uint32_t, HudLayer> m_hud; // [gta-recomp] native HUD layer per frame buffer
         // [gta-recomp] Per frame buffer, the shape (wide or 4:3) of the frame that last drew into it; a plain copy carries
