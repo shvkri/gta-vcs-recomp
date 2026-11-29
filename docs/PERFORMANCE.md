@@ -1419,3 +1419,30 @@ Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`6bd45e1`). See `NATIVE_REND
 ### Frame-time takeaway for Milestone 3–4
 
 In heavy Ocean Drive streaming (`~3,530–3,640` draws/frame), GPU shader execution stays small while `worker_ms` (`12.6–16.6 ms`) and `gs_ms` (`15.8–21.7 ms`) cap `host_fps` at `47–53 fps` because CPU still records and submits individual draw calls. Moving `VcsWorld` into `WorldArena` + Set 1 bindless eliminates per-chunk VB allocation and per-draw texture/constant-buffer updates (`99.97%–99.98%` steady-state coverage) as the prerequisite for Milestone 3 compute frustum/occlusion culling + `ExecuteIndirect` / `vkCmdDrawIndexedIndirectCount`.
+
+---
+
+## 2026-11-29 — GPU-Driven Milestone 3 (Two-Pass Reversed-Z Hi-Z & Multi-Draw Indirect)
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`941513b`). See `NATIVE_RENDERER.md` ("GPU-Driven Milestone 3") and `docs/superpowers/plans/2026-11-29-gpu-driven-m3-hiz-indirect.md` for architecture, compute bindings, RenderWare 3.7 correspondence, and flags (`PS2X_HW_INDIRECT=0`, `PS2X_GPU_CULL=0`, `PS2X_HIZ_FREEZE=1`, `hiz freeze|unfreeze`).
+
+### Measured draw-call reduction & Exit Gate (`PS2X_HW_ARENA_STATS=1`, `PS2X_RHI_STATS=1`)
+
+| Benchmark / Gate | Backend | M2 (`PS2X_HW_INDIRECT=0`) | M3 (Hi-Z + Indirect) | Notes |
+|---|---|---|---|---|
+| `bench.py --fps 0` `drive` (`VCS_VSYNC=0`) | D3D12 | `3,852` RHI draws/frame (`gs 8.0 ms`) | **`1,555` RHI draws/frame** (`-59.6%`) | **`2,293` `VcsWorld` subs -> `10.0` `ExecuteIndirect` calls/frame** (`4.0` batches, `0` fallback) |
+| `bench.py --fps 0` `drive` (`VCS_VSYNC=0`) | Vulkan 1.4 | `3,809` RHI draws/frame (`gs 8.0 ms`) | **`1,768` RHI draws/frame** (`-53.6%`) | **`2,293` `VcsWorld` subs -> `10.0` `vkCmdDrawIndexedIndirectCount` calls/frame** (`4.0` batches, `0` fallback) |
+| Standing Downtown `(575, 175)` (`1,753` world subs/frame) | D3D12 | `2,363` RHI draws/frame, `gl_ms 1.72` | **`633` RHI draws/frame** (`-73.2%`), **`gl_ms 1.60`** (`-7.0%`) | `14.0` indirect calls/frame (`6.0` batches) |
+| Standing Downtown `(575, 175)` (`1,753` world subs/frame) | Vulkan 1.4 | `2,395` RHI draws/frame, `gl_ms 1.58` | **`616` RHI draws/frame** (`-74.3%`), **`gl_ms 1.46`** (`-7.6%`) | `14.04` indirect calls/frame (`6.02` batches) |
+| `drive.py --spots 0,1 --seconds 12 --auto` (`PS2X_RHI_DEBUG=1`) | D3D12 & Vulkan | — | `~7.0` indirectCalls/frame (D3D12 `2,114/302`, Vulkan `2,100/301` for `213k–217k` subs) | `0` D3D12 debug errors/warnings (`vulkan-validationlayers` absent on Windows) |
+| `VCS_SELFTEST=1 PS2X_RHI_DEBUG=1` | D3D12 & Vulkan 1.4 | — | **`0 failure(s)`** | Includes `gpu hiz` (odd `15x11` pyramid) & `gpu cull` (Pass 1 + Pass 2 disocclusion + near guard + Frame 1 promotion) |
+| `scenes.py compare` (`PS2X_GPU_CULL=0 PS2X_HW_INDIRECT=0` vs M3) | D3D12 | Ref | **`8/8 ok`** (`loading=0.00`, `pause_map=0.00`, `flyover_base=0.00`, `cutscene_office=0.00`, `flyover_road=0.02`, `gameplay_hud=0.45`, `gameplay_resumed=0.98`) | Flyover steady-state: `1.98` indirectCalls/frame (`595/301` frames, `0` fallback) |
+| `cutscene_check.py` | D3D12 | — | **`PASS`** | Sky band black to `151`, max step `17` (`<= 45`) |
+| `missions.py --only 45,46,50,55,94 --seconds 30` | D3D12 | — | **`5/5 ok`** | `max_vu1_programs=0.0`, `dark_shots=0` across `30` shots, worst `frame_ms` `33.3–39.1` |
+| `tour.py --every 6 --limit 12 --settle 2.0` | D3D12 | — | **`12/12`, `0` restarts** (`8 ok`, `3 relocated`, `1 falling`, `0 dark/flicker/slow`) | `frame_ms` median `33.4`, `GS-path mean 0.0` |
+| Live `hiz freeze` -> sidestep `55 m` -> `hiz unfreeze` | D3D12 | — | **`PASS` (visual verified)** | Frozen foreground/occluded world chunks stayed culled cleanly (`hiz_2_frozen.png`) and restored immediately on unfreeze (`hiz_3_unfrozen.png`) |
+| Legacy fallback (`VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0`) | D3D11 | — | Clean drive spot (`frame_ms=33.3`, `black=0`, `dips=0`) | Non-arena path unaffected |
+
+### Frame-time takeaway for Milestone 4
+
+Milestone 3 collapses all `VcsWorld` API draw submissions by `>100x` (`~1,753–2,293` individual draws -> `10–14` indirect calls/frame, cutting total RHI draws by `54%–75%` and trimming `gl_ms` to `1.46–1.60 ms` on RX 7700 XT). On uncapped `drive` (`bench.py`), main-thread `gs_ms` (`8.0–8.1 ms`) and `worker_ms` (`6.5–6.8 ms`) stay nearly flat because CPU still rebuilds `~2,263` `GpuChunkMeta`/`GpuWorldConstants` structs per frame (`~1.2 MB/frame` via `prepareArenaBatch`) and the remaining `~1,545` RHI draws are individual `VcsLit`/`VcsSkinned`/`fx` draws. Eliminating per-frame CPU constant rebuilds + instancing/indirect batching `VcsLit` props in Milestone 4 targets the remaining `~1,500` draws/frame and CPU GS overhead directly.

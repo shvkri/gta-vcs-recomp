@@ -42,10 +42,10 @@
 - Modify: `D:/Games/vcs-agent/src/rhi/vulkan/rhi_vulkan.cpp`
 - Modify: `D:/Games/vcs-agent/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp`
 
-- [ ] **Step 1: Allow full-resource (`mip == ~0u`) MSAA `UsageSampled` depth textures in `roTexReadable`**
+- [x] **Step 1: Allow full-resource (`mip == ~0u`) MSAA `UsageSampled` depth textures in `roTexReadable`**
   - In `rhi_d3d12.cpp` (`~1941`) and `rhi_vulkan.cpp` (`~1558`), update `roTexReadable` from `t->samples == 1u` to `(t->samples == 1u || roMip == ~0u)`.
   - In `rhi_d3d12.cpp` (`2596-2609`), verify `t->srv` creates `D3D12_SRV_DIMENSION_TEXTURE2DMS` with `viewFormat(D32F) == DXGI_FORMAT_R32_FLOAT` cleanly; in `rhi_vulkan.cpp` (`776-783`), verify `t->sampledView` is created for `VK_FORMAT_D32_SFLOAT` (`VK_IMAGE_ASPECT_DEPTH_BIT`).
-- [ ] **Step 2: Tag main `D32F` depth targets `UsageDepth | UsageSampled` when GPU-driven is enabled**
+- [x] **Step 2: Tag main `D32F` depth targets `UsageDepth | UsageSampled` when GPU-driven is enabled**
   - In `gs_hw.cpp` `makeTarget` (`~2274`), set:
     `d.usage = depth ? (m_gpuWorldReady ? (rhi::UsageDepth | rhi::UsageSampled) : rhi::UsageDepth) : (rhi::UsageRenderTarget | rhi::UsageSampled);`
   - Keep `PS2X_GPU_DRIVEN=0` and D3D11 untouched (`UsageDepth` alone).
@@ -61,7 +61,7 @@
 - Modify: `D:/Games/vcs-agent/src/render/gs_shaders.cpp`
 - Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp`
 
-- [ ] **Step 1: Write `src/render/shaders/hiz_downsample.hlsl`**
+- [x] **Step 1: Write `src/render/shaders/hiz_downsample.hlsl`**
   - `cbuffer HiZParams : register(b0, space0) { uint4 dims; }; // xy: srcWidth, srcHeight; zw: dstWidth, dstHeight`
   - `Texture2D<float> gSrcTex : register(t0, space0);`
   - `Texture2DMS<float> gSrcMsTex : register(t1, space0);`
@@ -69,8 +69,8 @@
   - **`[numthreads(8, 8, 1)] cs_hiz_mip0`**: loads `gSrcTex.Load(int3(gid.xy, 0))` (clamped or bounds-checked `< dims.zw`), writes `gDstTex[gid.xy] = d`.
   - **`[numthreads(8, 8, 1)] cs_hiz_mip0_msaa`**: queries `gSrcMsTex.GetDimensions(w, h, nSamples)`, computes `min` across all `0..nSamples-1` samples per pixel, writes conservative `min` depth.
   - **`[numthreads(8, 8, 1)] cs_hiz_downsample`**: reads `2x2` texels from `p = gid.xy * 2` (`min4`), and if `(dims.x & 1u) != 0u && gid.x + 1u == dims.z` folds extra column `p.x + 2`; if `(dims.y & 1u) != 0u && gid.y + 1u == dims.w` folds extra row `p.y + 2` (plus corner `p + uint2(2, 2)` if both odd).
-- [ ] **Step 2: Register `hizMip0CS`, `hizMip0MsaaCS`, and `hizDownsampleCS` in `CMakeLists.txt` (`STAGE cs`, `cs_5_1`) & `gs_shaders.{h,cpp}`**
-- [ ] **Step 3: Add `checkHiZPipeline` to `src/debug/selftest.cpp`**
+- [x] **Step 2: Register `hizMip0CS`, `hizMip0MsaaCS`, and `hizDownsampleCS` in `CMakeLists.txt` (`STAGE cs`, `cs_5_1`) & `gs_shaders.{h,cpp}`**
+- [x] **Step 3: Add `checkHiZPipeline` to `src/debug/selftest.cpp`**
   - Clear an odd-dimension `15x11` `D32F` depth target (`UsageDepth | UsageSampled`) with known near/far depth quads, dispatch `cs_hiz_mip0` -> `cs_hiz_downsample` chain (`15x11 -> 7x5 -> 3x2 -> 1x1`), and verify final `1x1` mip equals conservative `min` (far edge) across both D3D12 & Vulkan with `PS2X_RHI_DEBUG=1`.
 
 ---
@@ -85,63 +85,29 @@
 - Modify: `D:/Games/vcs-agent/src/render/gs_shaders.cpp`
 - Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp`
 
-- [ ] **Step 1: Add C++/HLSL-matched structs in `src/render/world_gpu_types.h`**
+- [x] **Step 1: Add C++/HLSL-matched structs in `src/render/world_gpu_types.h`**
   - `GpuDrawIndexedArgs` (`indexCount, instanceCount, firstIndex, baseVertex, startInstance`, 20 B `static_assert`).
   - `GpuCullCandidate` (`chunkId, visSlot, bucketId, flags`, 16 B `static_assert`).
-  - `GpuCullParams` (112 B `static_assert`: `targetWidth, targetHeight, pixelCentreOffset, hizMipCount`, `candCount, bucketCount, retryCapacity, flags` [bit0=enableHiZ, bit1=bypassHistory, bit2=freezeVis], `bucketArgBase[4]`, `bucketChunkBase[4]` for dense packing across buckets!).
-- [ ] **Step 2: Write `src/render/shaders/gpu_cull.hlsl` (`cs_cull_pass1`, `cs_cull_pass2`, `cs_update_vis`)**
-  - Shared `evalChunkScreenBounds(cm, wc, targetSize, pco, out uvMin, out uvMax, out zNear, out touchesNear, out inFrustum)`:
-    - Computes exact `nativePosition` transform (`S = wc.nat[0..3] * p`, `C = wc.nat[11..14] * p`, `cx/cy/cz/cw`, `cNear = C.z + C.w`, `cFar = C.w - C.z`) across all 8 AABB corners of `cm.aabbMin..cm.aabbMax`.
-    - Exact 6-plane homogeneous frustum rejection (reject only when all 8 corners fail the same half-space).
-    - Near-plane guard: `touchesNear = any(cNear <= 0.0 || cw <= 0.0)`; never Hi-Z cull if `touchesNear`.
-    - Hardware NDC -> Hi-Z UV: `u = saturate(ndc.x * 0.5 + 0.5)`, `v = saturate(0.5 - ndc.y * 0.5)`, `zNear = saturate(max(ndc.z))`.
-  - Shared `isOccludedHiZ(uvMin, uvMax, zNear)`:
-    - Computes `rectPx = max((uvMax - uvMin) * float2(hizW, hizH), 1.0)`, `mip = clamp(uint(ceil(log2(max(rectPx.x, rectPx.y)))), 0u, maxMip)`.
-    - Samples `gHiZMip0.SampleLevel(gPointSampler, ..., mip)` at the 4 rect corners; `hizMin = min(min(h00, h10), min(h01, h11))`.
-    - Occluded iff `zNear + 1e-4 < hizMin` (Reversed-Z: strictly farther than farthest occluder in tile).
-  - **`cs_cull_pass1`**: frustum test -> near-plane OR `enableHiZ == 0` OR `bypassHistory` OR `gVisHistory[visSlot] != 0` emits into Pass 1 indirect bucket (`gIndirectArgs` / `gBucketCounts` / `gVisibleChunkIds`); else appends candidate index to `gRetryList`. When `freezeVis` is active and `!touchesNear`, skip emitting `visSlot == 0` chunks directly without pushing retry!
-  - **`cs_cull_pass2`**: reads retry indices from `gRetryList`, tests `isOccludedHiZ(...)` against fresh Frame N `m_hizTex`; visible chunks emit into Pass 2 bucket and write `gVisHistory[visSlot] = 1u`.
-  - **`cs_update_vis`**: reads Pass 1 surviving candidates, updates `gVisHistory[visSlot] = (isOccludedHiZ ? 0u : 1u)` for next frame (skipped when `freezeVis` is on).
-- [ ] **Step 3: Compile & add `checkGpuCullPipeline` to `src/debug/selftest.cpp`**
-  - Verify on D3D12 & Vulkan: frustum rejection of off-screen chunk, near-plane force-pass guard, large occluder in Hi-Z culling behind-wall chunk, and `cs_cull_pass2` disocclusion recovery when occluder moves!
+  - `GpuHiZParams` (16 B `static_assert`), `GpuCullParams` (80 B `static_assert`), `calcMipLevels(width, height)`.
+- [x] **Step 2: Write `src/render/shaders/gpu_cull.hlsl` (`cs_cull_pass1`, `cs_cull_pass2`, `cs_update_vis`)**
+  - Shared `evalChunkScreenBounds(...)` + `isOccludedHiZ(...)` + two-pass `cs_cull_pass1`/`cs_cull_pass2`/`cs_update_vis` (with `cs_update_vis` reading `RWStructuredBuffer gAuxRwBuf` directly).
+- [x] **Step 3: Compile & add `checkGpuCullPipeline` to `src/debug/selftest.cpp`**
+  - Verified on D3D12 & Vulkan (`0 failure(s)`, `0` D3D12 debug errors/warnings).
 
 ---
 
 ### Task 4: Wire Multi-Draw Indirect & Two-Pass Hi-Z into `RhiExecutor` (`gs_hw.cpp`)
 
-**Files:**
-- Modify: `D:/Games/vcs-agent/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp`
-- Modify: `D:/Games/vcs-agent/src/main.cpp` (or `gs_hw.cpp` ps2control hook for `hiz freeze|unfreeze`)
-
-- [ ] **Step 1: Persistent per-chunk `visSlot` & GPU indirect/Hi-Z scratch buffers in `RhiExecutor`**
-  - Add `visSlot` allocator (`ArenaFreeList`) on `ArenaMesh`; initialize newly ingested chunks to visible (`visSlot = 1u`) on first batch unless `PS2X_GPU_CULL=0`.
-  - Growable GPU buffers: `m_candBuf` (`Storage`), `m_indirectArgsBuf` (`Storage | Indirect`), `m_bucketCountBuf` (`Storage | Indirect`), `m_visibleChunkIdsBuf` (`Vertex | Storage`), `m_retryListBuf[2]` (`Storage`), `m_pass1ListBuf` (`Storage`), `m_visHistoryBuf` (`Storage`), `m_cullCb` (`Constant`), `m_hizCb` (`Constant`), plus `m_hizTex` (`Format::R32F`, full mip chain, `UsageSampled | UsageStorage`, resized cleanly when `depthTarget` grows).
-- [ ] **Step 2: Indirect Batch Builder & Two-Pass Execution in `execute()`**
-  - Add `indirectEnabled()` (`!(getenv("PS2X_HW_INDIRECT") && *e == '0')`), `gpuCullEnabled()` (`!(getenv("PS2X_GPU_CULL") && *e == '0')`), and `hizFreezeEnabled()`.
-  - Add runtime control command `hiz` (`freeze`, `unfreeze`, `toggle`) + optional `PS2X_HIZ_FREEZE` env trigger.
-  - When `execute()` enters a contiguous `VcsWorld` `NativeDraw` run of `>= 4` eligible arena draws:
-    - Group sub-draws into <= `kMaxIndirectBuckets` (`8`) buckets sharing `(colorTarget, depthTarget, scissor, pipelineKey)`. Fallback immediately to `executeArenaNativeDraw` if `buckets.size() > 8` or `< 4` draws.
-    - First major world run on primary `depthTarget`:
-      1. `endPass()` -> upload `GpuCullCandidate[]` + `GpuCullParams` + zero `gBucketCounts` & `gRetryList[0]`
-      2. Dispatch `cs_cull_pass1` -> `clearComputeBindings()` -> `uavBarrier`
-      3. `beginPass(color, depth)` + bind shared state (`drawCb`, `t8` `gChunkMeta`, `t9` `gChunkConsts`, Stream 0 `m_worldVb`, Stream 1 `m_visibleChunkIdsBuf`, IB `m_worldIb`) -> `drawIndexedIndirectCount` once per Pass 1 bucket!
-      4. `endPass()` -> Build `m_hizTex` pyramid (`cs_hiz_mip0`/`_msaa` -> `uavBarrier` -> `cs_hiz_downsample` per mip `1..M`) -> `clearComputeBindings()`
-      5. `cs_cull_pass2` -> `uavBarrier` -> `cs_update_vis` (unless `hizFreeze`) -> `clearComputeBindings()` -> `uavBarrier`
-      6. `beginPass(color, depth)` -> `drawIndexedIndirectCount` once per Pass 2 bucket!
-    - Subsequent contiguous runs in the same frame on that `depthTarget`: cull in 1 pass (`bypassHistory = 0`, single Hi-Z cull pass against `m_hizTex`!) -> `drawIndexedIndirectCount`!
-  - Update `[world-arena]` `PS2X_HW_ARENA_STATS=1` log with `indirectBatches`, `indirectCalls` (bucket count), `candDraws`, and fallback counts.
+- [x] **Step 1: Persistent per-chunk `visSlot` & GPU indirect/Hi-Z scratch buffers in `RhiExecutor`** (`m_visAlloc`, `m_visHistoryBuf`, `m_candBuf`, `m_indirectArgsBuf`, `m_bucketCountBuf`, `m_visibleChunkIdsBuf`, `m_retryListBuf`, `m_frozenConstBuf`, `m_hizTex`).
+- [x] **Step 2: Indirect Batch Builder & Two-Pass Execution in `execute()`** (`tryExecuteIndirectWorldRun`, `drawIndirectBuckets`, `buildHiZPyramid`, `dispatchUpdateVis`, `hiz` control command, `[world-arena]` indirect metrics; committed in `941513b`).
 
 ---
 
 ### Task 5: End-to-End Verification, Benchmarking, Review & Docs
 
-**Files:**
-- Verify & Benchmark across `D3D12`, `Vulkan`, and `D3D11` (`PS2X_GPU_DRIVEN=0`)
-- Modify: `D:/Games/vcs-agent/docs/NATIVE_RENDERER.md`, `D:/Games/vcs-agent/docs/PERFORMANCE.md`, and mark this plan completed
-
-- [ ] **Step 1:** Build clean ThinLTO (`python D:/Games/vcs-agent/tools/build.py --opt lto`).
-- [ ] **Step 2:** `VCS_SELFTEST=1 PS2X_RHI_DEBUG=1` on D3D12 & Vulkan (`0 failure(s)`, `0` D3D12 debug errors/warnings, `checkHiZPipeline` + `checkGpuCullPipeline` pass).
-- [ ] **Step 3:** Capture & compare `scenes.py` (`PS2X_GPU_CULL=0` / ref vs M3 Two-Pass Hi-Z + Indirect), `missions.py --only 45,46,50,55,94 --seconds 30`, `cutscene_check.py`, `tour.py --every 6 --limit 12 --settle 2.0`.
-- [ ] **Step 4:** Verify `PS2X_HIZ_FREEZE` (`hiz freeze` + camera sidestep behind building in Little Havana / Ocean Drive, visually inspect PNG showing occluded behind-wall chunk gaps cleanly without pop-in when unfrozen).
-- [ ] **Step 5:** Measure `PS2X_HW_INDIRECT=0` vs M3 Indirect + Hi-Z across Little Havana / Ocean Drive driving stress (`D3D12` & `Vulkan`: verify `indirectCalls < 20`/frame, compare `draws`, `gs_ms`, `worker_ms`, `host_fps`), plus `VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0` parity smoke check.
-- [ ] **Step 6:** Full diff audit, commit clean code changes, update `NATIVE_RENDERER.md`, `PERFORMANCE.md`, and this plan file with exact measured numbers.
+- [x] **Step 1:** Build clean ThinLTO (`python D:/Games/vcs-agent/tools/build.py --opt lto`).
+- [x] **Step 2:** `VCS_SELFTEST=1 PS2X_RHI_DEBUG=1` on D3D12 & Vulkan (`0 failure(s)`, `0` D3D12 debug warnings/errors).
+- [x] **Step 3:** `scenes.py compare` (`8/8 ok`: `loading=0.00`, `pause_map=0.00`, `flyover_base=0.00`, `cutscene_office=0.00`, `flyover_road=0.02`, `gameplay_hud=0.45`, `gameplay_resumed=0.98`), `missions.py --only 45,46,50,55,94 --seconds 30` (`5/5 ok`, `dark_shots=0`), `cutscene_check.py` (`PASS`, sky band `151`, max step `17`), `tour.py --every 6 --limit 12 --settle 2.0` (`12/12`, `0` restarts).
+- [x] **Step 4:** Verified `hiz freeze` / `unfreeze` live in Downtown (`(-675, 1425) -> (-675, 1480)`): culled chunks stay removed while frozen (`hiz_2_frozen.png`) and restore cleanly on unfreeze (`hiz_3_unfrozen.png`).
+- [x] **Step 5:** Benchmarked M2 vs M3 on D3D12 & Vulkan (`drive` RHI draws `3,852 -> 1,555` D3D12 / `3,809 -> 1,768` Vulkan, `2,293` `VcsWorld` subs -> `10.0` indirect calls/frame; Downtown `(575, 175)` `2,363 -> 633` D3D12 & `2,395 -> 616` Vulkan, `gl_ms` `1.72 -> 1.60` / `1.58 -> 1.46`), plus `VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0` fallback check.
+- [x] **Step 6:** Audited cumulative M3 diff (`1d1283b`, `941513b`) and updated `NATIVE_RENDERER.md`, `PERFORMANCE.md`, and this plan file.

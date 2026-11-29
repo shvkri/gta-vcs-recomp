@@ -774,8 +774,47 @@ Follows `docs/superpowers/plans/2026-11-28-gpu-driven-m2-world-arena-clipping.md
   - `PS2X_HW_ARENA_FALLBACK=1`: force `VcsWorld` draws through `draw()` (reads `*m_worldVb` with vertex byte offset).
   - `PS2X_HW_TEX_DEDUP=0`: disable 128-bit content deduplication across `m_textures`.
   - `PS2X_HW_ARENA_TRIM=0`: disable 85%/80% gradual arena/bindless trim.
-  - `PS2X_HW_ARENA_STATS=1`: log `[world-arena]` metrics every 5 s (`arenaDraws`, `fallback(tr,rt,mesh,idx,tex,cap)`,
-    `chunksResident`, `vb%`, `ib%`, `bindless`, `texDedupHits`).
+  - `PS2X_HW_ARENA_STATS=1`: log `[world-arena]` metrics every 5 s (`arenaDraws`, `indirectBatches`, `indirectCalls`,
+    `indirectSubs`, `fallback(tr,rt,mesh,idx,tex,cap)`, `chunksResident`, `vb%`, `ib%`, `bindless`, `texDedupHits`).
+
+### GPU-Driven Milestone 3: Two-Pass Reversed-Z Hi-Z Occlusion & Multi-Draw Indirect (2026-11-29)
+
+Follows `docs/superpowers/plans/2026-11-29-gpu-driven-m3-hiz-indirect.md` (commits `1d1283b`, `941513b`):
+
+- **Depth-SRV & MSAA compute readback (`rhi_d3d12.cpp`, `rhi_vulkan.cpp`, `gs_hw.cpp` `makeTarget`):**
+  - Updated `roTexReadable` to allow full-resource (`mip == ~0u`) SRVs on MSAA textures so `D32F` depth targets tagged
+    `UsageDepth | UsageSampled` when `m_gpuWorldReady` feed Hi-Z generation without extra depth resolve passes.
+- **Reversed-Z Hi-Z Pyramid (`src/render/shaders/hiz_downsample.hlsl`, `calcMipLevels`):**
+  - `cs_hiz_mip0` / `cs_hiz_mip0_msaa` project `D32F` scene depth (`0.0f` far clear, `GreaterEqual`) into `R32F` mip 0
+    (`[[vk::image_format("r32f")]]` under `VCS_SPIRV`), taking the conservative `min` across MSAA samples.
+  - `cs_hiz_downsample` performs `min4` across `2x2` blocks plus odd-width/odd-height edge folding (`dims.xy & 1u`) down
+    to `1x1` (`m_hizTex`). Verified on an odd `15x11` pyramid in `checkHiZPipeline`.
+- **Two-Pass GPU Frustum + Hi-Z Culling (`src/render/shaders/gpu_cull.hlsl`, `world_gpu_types.h`):**
+  - `evalChunkScreenBounds()` evaluates all 8 AABB corners of `GpuChunkMeta` through `nativePosition()` (`nat[0..3]`,
+    `nat[11..14]`, `nat31`), rejects off-frustum chunks in homogeneous space, guards near-plane straddling chunks
+    (`touchesNear`), and computes tight screen UV bounds + `zNear` without CPU matrix work (`RwCameraFrustumTestSphere`
+    / RenderWare 3.7 Vol. I Ch. 5 equivalent on GPU).
+  - Persistent per-resident-chunk visibility slots (`ArenaMesh::visSlot` managed by `m_visAlloc` + `m_visHistoryBuf`,
+    initialized to `1u` on `ingestWorldMesh`, reclaimed 3 frames after `MeshDelete`):
+    - **Pass 1 (`cs_cull_pass1`)**: emits previously visible (`visHistory != 0`), near-straddling, or initial chunks as
+      20-byte `GpuDrawIndexedArgs` (`startInstance = outSlot`) and `gVisibleChunkIds[outSlot] = chunkId`, pushing
+      previously occluded in-frustum candidates into `gRetryList`.
+    - **Pass 2 (`cs_cull_pass2`)** & **`cs_update_vis`**: after `drawIndexedIndirectCount` executes Pass 1 buckets and
+      `buildHiZPyramid` updates `m_hizTex`, re-tests `gRetryList` against Frame N Hi-Z for instant zero-pop-in disocclusion
+      recovery, updates `gVisHistory` directly via `RWStructuredBuffer`, and executes surviving Pass 2 buckets.
+    - Subsequent contiguous `VcsWorld` runs on the same frame depth buffer run single-pass against fresh `m_hizTex`
+      (`singlePassHiZ = 1`), preserving exact command ordering around `VcsLit` props and `gs` RT effects.
+- **`RhiExecutor` indirect batching & debug freeze (`gs_hw.cpp`, `gs_hw.h`, `main.cpp`):**
+  - `tryExecuteIndirectWorldRun()` collapses contiguous `>= 4`-draw `VcsWorld` runs sharing `(colorTarget, depthTarget,
+    scissor)` into `<= 8` PSO buckets executed via `drawIndexedIndirectCount` (`ExecuteIndirect` /
+    `vkCmdDrawIndexedIndirectCount`), falling back seamlessly on transient/RT/log/marker draws or `> 8` buckets.
+  - `hiz freeze|unfreeze|toggle` (`ps2control` command via `gsHwSetHiZFreeze`, or `PS2X_HIZ_FREEZE=1`) freezes both
+    `m_visHistoryBuf` and a per-`visSlot` camera snapshot (`m_frozenConstBuf`) in compute while drawing survivors with
+    live camera constants in `vs_world_arena` so occluded blocks behind walls stay visible as holes when sidestepping.
+- **Environment variables & controls (M3):**
+  - `PS2X_HW_INDIRECT=0`: disable M3 compute Hi-Z & `drawIndexedIndirectCount` batching (restores M2 per-draw `executeArenaNativeDraw`).
+  - `PS2X_GPU_CULL=0`: keep multi-draw indirect bucket submission active with compute frustum/bypass mode (`enableHiZ=0`).
+  - `PS2X_HIZ_FREEZE=1` / control command `hiz freeze|unfreeze|toggle`: freeze/inspect Hi-Z occlusion + frustum cull state.
 
 ## Verification
 
