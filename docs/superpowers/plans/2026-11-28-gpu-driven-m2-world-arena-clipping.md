@@ -49,11 +49,11 @@ All HLSL shaders (`gs_draw.hlsl` & `gpu_selftest.hlsl`) and C++ RHI backends (`r
 - Modify: `D:/Games/vcs-agent/src/rhi/null/rhi_null.cpp`
 - Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp`
 
-- [ ] **Step 1: Inspect exact RHI target ranges before editing**
+- [x] **Step 1: Inspect exact RHI target ranges before editing**
 
 Read `D:/Games/vcs-agent/src/rhi/d3d12/rhi_d3d12.cpp` around `DxBuffer` (`220-320`, `1350-1435`, `2220-2310`, `2840-2940`), `D:/Games/vcs-agent/src/rhi/vulkan/rhi_vulkan.cpp` around `copyToBuffer` / `createLayout` / `drawIndexed` (`980-1055`, `1550-1650`, `2360-2440`, `2940-3030`), `D:/Games/vcs-agent/src/rhi/d3d11/rhi_d3d11.cpp` (`920-970`), and `D:/Games/vcs-agent/src/debug/selftest.cpp` (`360-420`) to verify exact surrounding lines, state tracking members, and shader visibility flags.
 
-- [ ] **Step 2: Extend `rhi::Device` interface in `src/rhi/rhi.h`**
+- [x] **Step 2: Extend `rhi::Device` interface in `src/rhi/rhi.h`**
 
 Add to `rhi::Device` right after `updateBuffer` (`src/rhi/rhi.h:389`) and `drawIndexed` (`src/rhi/rhi.h:423`) and `unregisterBindlessTexture` (`src/rhi/rhi.h:503`):
 
@@ -78,7 +78,7 @@ Add to `rhi::Device` right after `updateBuffer` (`src/rhi/rhi.h:389`) and `drawI
         }
 ```
 
-- [ ] **Step 3: Implement D3D12 methods and verify root signature stage visibility (`src/rhi/d3d12/rhi_d3d12.cpp`)**
+- [x] **Step 3: Implement D3D12 methods and verify root signature stage visibility (`src/rhi/d3d12/rhi_d3d12.cpp`)**
 
 Key invariants in `rhi_d3d12.cpp`:
 1. Check `createRootSignature`: confirm `t8..t11` (`DESCRIPTOR_RANGE_TYPE_SRV`, register 8, space 0) and Set 1 (`t0[4096], s0[16]`, space 1) use `D3D12_SHADER_VISIBILITY_ALL` (so both VS and PS can read `GpuChunkMeta`/`GpuWorldConstants` and `gBindlessTextures`/`gBindlessSamplers`).
@@ -101,7 +101,7 @@ Key invariants in `rhi_d3d12.cpp`:
    - Pick `handle = sampler ? static_cast<DxSampler *>(sampler)->handle : static_cast<DxSampler *>(slot == 1u ? m_linearSampler.get() : m_defaultSampler.get())->handle`.
    - Copy descriptor into `m_samplerHeap` at `kBindlessSamplerBase + slot`. Note: only update at init or outside active GPU use (in M2 `RhiExecutor` configures slots `0..9` once in constructor before any frame draws; if called mid-frame, defer or check `m_inPass` cleanly!).
 
-- [ ] **Step 4: Implement Vulkan methods and verify descriptor layout visibility (`src/rhi/vulkan/rhi_vulkan.cpp`)**
+- [x] **Step 4: Implement Vulkan methods and verify descriptor layout visibility (`src/rhi/vulkan/rhi_vulkan.cpp`)**
 
 Key invariants in `rhi_vulkan.cpp`:
 1. Verify `createLayout()` (`src/rhi/vulkan/rhi_vulkan.cpp:2360-2410`): ensure graphics `kStorageBinding` (`t8..t11` = bindings 48..51) has `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`, and Set 1 `kSamplerBinding` (`binding 32`) has `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT` (or `ALL`).
@@ -119,7 +119,7 @@ Key invariants in `rhi_vulkan.cpp`:
    - `VkSampler samp = sampler ? static_cast<VkSamp *>(sampler)->sampler : (slot == 1u ? static_cast<VkSamp *>(m_linearSampler.get())->sampler : static_cast<VkSamp *>(m_defaultSampler.get())->sampler);`
    - `vkUpdateDescriptorSets` on `kSamplerBinding`, `dstArrayElement = slot`, `VK_DESCRIPTOR_TYPE_SAMPLER`.
 
-- [ ] **Step 5: Implement D3D11 and Null stubs (`src/rhi/d3d11/rhi_d3d11.cpp`, `src/rhi/null/rhi_null.cpp`)**
+- [x] **Step 5: Implement D3D11 and Null stubs (`src/rhi/d3d11/rhi_d3d11.cpp`, `src/rhi/null/rhi_null.cpp`)**
 
 In `rhi_d3d11.cpp`:
 - `updateBufferRegion`: if `!b.desc().dynamic && data && size && offset < b.desc().size`, `const size_t n = std::min(size, b.desc().size - offset); D3D11_BOX box{UINT(offset), 0, 0, UINT(offset + n), 1, 1}; m_context->UpdateSubresource(b.buffer.Get(), 0, &box, data, 0, 0);`
@@ -128,7 +128,7 @@ In `rhi_d3d11.cpp`:
 
 In `rhi_null.cpp`: empty no-op overrides for `updateBufferRegion`, `copyBuffer`, `drawIndexedInstanced`.
 
-- [ ] **Step 6: Extend headless GPU selftest (`src/debug/selftest.cpp`) and verify**
+- [x] **Step 6: Extend headless GPU selftest (`src/debug/selftest.cpp`) and verify**
 
 In `checkGpuComputeIndirect()` (or a sub-check inside `selftest.cpp`):
 1. Create a `Storage | Vertex` buffer `megaBuf` of `512` bytes initialized to zeros; populate `[64..128)` via `updateBufferRegion`, copy into `megaBuf2` at offset `128` via `copyBuffer`, verify downstream `gpu_selftest.hlsl` draw or direct readback produces expected pixels using `setBindlessSampler(2, repeatSampler)` and `drawIndexedInstanced(..., firstInstance = 1)` alongside M1 indirect test!
@@ -139,7 +139,7 @@ In `checkGpuComputeIndirect()` (or a sub-check inside `selftest.cpp`):
    ```
    Expected: `[build] ok`, `[selftest] 0 failure(s)`, zero D3D12 debug layer errors/warnings across D3D12 & Vulkan.
 
-- [ ] **Step 7: Commit Task 1**
+- [x] **Step 7: Commit Task 1**
 ```powershell
 git -C D:/Games/vcs-agent add src/rhi/rhi.h src/rhi/d3d12/rhi_d3d12.cpp src/rhi/vulkan/rhi_vulkan.cpp src/rhi/d3d11/rhi_d3d11.cpp src/rhi/null/rhi_null.cpp src/debug/selftest.cpp
 git -C D:/Games/vcs-agent commit -m "rhi: add updateBufferRegion, copyBuffer, drawIndexedInstanced, and setBindlessSampler"
@@ -155,7 +155,7 @@ git -C D:/Games/vcs-agent commit -m "rhi: add updateBufferRegion, copyBuffer, dr
 - Modify: `D:/Games/vcs-agent/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp`
 - Modify: `D:/Games/vcs-agent/tools/tour.py`
 
-- [ ] **Step 1: Fix `VSOut` interpolation and `nativePosition` homogeneous clip-space transform in `src/render/shaders/gs_draw.hlsl`**
+- [x] **Step 1: Fix `VSOut` interpolation and `nativePosition` homogeneous clip-space transform in `src/render/shaders/gs_draw.hlsl`**
 
 Why `PS2X_HLE_CLIPPED=1` failed on `GON_C3` poolside:
 - `nativePosition()` divided `S.xyz / S.w`, applied non-linear `trunc(...)/16`, `floor(...)`, `min(..., 1.0)`, output `o.stq = st / S.w`, and `VSOut` declared `stq`, `col`, `fog`, `depth` as `noperspective`. For triangles crossing the near plane (`S.w <= 0`), behind-camera vertices inverted `q = 1 / S.w < 0` and negative depth; clipping/interpolating `noperspective stq` caused `stq.z` to cross `<= 0` and non-linear `trunc`/`min` broke homogeneous clip-space linearity.
@@ -203,7 +203,7 @@ Wait — also inspect `GON_C3` visually after this change! Check:
 1. Does `nat[31].z` + `S.z` ever go slightly above `S.w` or below `0` with `d.depthClip = false`? With `d.depthClip = false` (depth clamp), hardware still clips `-w <= x <= w`, `-w <= y <= w`, and `o.clip >= 0` (`C.z` in `[-C.w, +C.w]` where near is `w >= 0.3` so `w > 0`), and clamps `z/w` to `[0, 1]`.
 2. Check if any `GON_C3` poolside packet has `C.z` / `C.w` signs or guard band planes that differ from `C.z + C.w, C.w - C.z`: if testing mission 94 reveals `o.clip` is excluding or mis-clipping any triangle (`C.w < 0` or `C` matrix differences), log a sample `C` and `S` from a clipped packet in `GON_C3` and verify against `vcs_vu_clipper.cpp` planes `qwords 59..64`!
 
-- [ ] **Step 2: Enable `PS2X_HLE_CLIPPED` by default in `src/game/vcs_hle_world.cpp`**
+- [x] **Step 2: Enable `PS2X_HLE_CLIPPED` by default in `src/game/vcs_hle_world.cpp`**
 
 At `src/game/vcs_hle_world.cpp:2180-2193`:
 Update the toggle so native GPU clipping is ON by default, while `PS2X_HLE_CLIPPER_REF=1` (or `PS2X_HLE_CLIPPED=0`) still routes clipped packets through `vcs_vu_clipper.cpp` as the CPU reference!
@@ -223,7 +223,7 @@ Update the toggle so native GPU clipping is ON by default, while `PS2X_HLE_CLIPP
 
 (Check both `vcs_hle_world.cpp:10` comment and `2181-2187` so comments reflect the fixed default.)
 
-- [ ] **Step 3: Fix `[gsdraws]` header parser in `tools/tour.py`**
+- [x] **Step 3: Fix `[gsdraws]` header parser in `tools/tour.py`**
 
 Read lines `65-80` of `D:/Games/vcs-agent/tools/tour.py`. Update `parse_gsdraws` so `[gsdraws] <frames> frames: <gs> GS-path, <packed> packed (<pverts> v, ...)` parses without crashing on `'packed'`, while keeping `out["frames"]`, `out["draws"]`, `out["vertices"]`, and adding `out["packed_draws"]` / `out["packed_vertices"]` cleanly via `re.search`:
 
@@ -250,7 +250,7 @@ def parse_gsdraws(reply):
     return out
 ```
 
-- [ ] **Step 4: Build and verify `GON_C3`, `MAR_A1`, `MAR_A3`, missions `45,46,50,55,94`, and `scenes.py compare`**
+- [x] **Step 4: Build and verify `GON_C3`, `MAR_A1`, `MAR_A3`, missions `45,46,50,55,94`, and `scenes.py compare`**
 
 ```powershell
 python D:/Games/vcs-agent/tools/build.py --opt lto
@@ -261,7 +261,7 @@ python D:/Games/vcs-agent/tools/scenes.py compare D:/Games/vcs-agent-build/run/m
 ```
 Also inspect `D:/Games/vcs-agent-build/run/m2_t2_missions/094_GON_C3/005.png..025.png` via `read_file` to visually confirm the poolside ground in `GON_C3` renders with full textured tile geometry! Check `packed_draws` drop compared to `PS2X_HLE_CLIPPER_REF=1`.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 ```powershell
 git -C D:/Games/vcs-agent add src/render/shaders/gs_draw.hlsl src/game/vcs_hle_world.cpp tools/tour.py
 git -C D:/Games/vcs-agent commit -m "world: fix GPU native clipping (GON_C3) and enable PS2X_HLE_CLIPPED by default"
@@ -276,7 +276,7 @@ git -C D:/Games/vcs-agent commit -m "world: fix GPU native clipping (GON_C3) and
 - Modify: `D:/Games/vcs-agent/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp`
 - Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp` (free-list coalescing + deferred reclaim unit test)
 
-- [ ] **Step 1: Create shared GPU struct & arena allocator header `src/render/world_gpu_types.h`**
+- [x] **Step 1: Create shared GPU struct & arena allocator header `src/render/world_gpu_types.h`**
 
 Define exact 16B-aligned structs shared cleanly between `gs_hw.cpp` and `selftest.cpp` (and mirrored identically in `gs_draw.hlsl`), plus a header-only `ArenaFreeList` allocator with first-fit allocation, sorted neighbor block coalescing, and `kFrames` deferred reclaim:
 
@@ -430,7 +430,7 @@ namespace render
 }
 ```
 
-- [ ] **Step 2: Wire `WorldArena` infrastructure, Strip->Index ingest, AABB computation, and Bindless Texture Registry into `gs_hw.cpp`**
+- [x] **Step 2: Wire `WorldArena` infrastructure, Strip->Index ingest, AABB computation, and Bindless Texture Registry into `gs_hw.cpp`**
 
 Read `D:/Games/vcs-agent/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp` around:
 - Top includes (`1-60`) to include `"render/world_gpu_types.h"`
@@ -489,7 +489,7 @@ Implement cleanly in `gs_hw.cpp`:
      - `m_chunkConstBuf` (`4096 * sizeof(GpuWorldConstants)`, `BufferUsage::Storage`, `false`, `"world chunk consts"`, `elementStride = sizeof(GpuWorldConstants)`)
    - Grow helpers (`ensureChunkCapacity(uint32_t neededChunks)`): reallocate x2 cleanly via `copyBuffer` / re-init `m_chunkIdVb` outside active pass!
 
-- [ ] **Step 3: Unit test `ArenaFreeList` coalescing and deferred reclaim in `src/debug/selftest.cpp`**
+- [x] **Step 3: Unit test `ArenaFreeList` coalescing and deferred reclaim in `src/debug/selftest.cpp`**
 
 Add a deterministic CPU test in `selftest.cpp`:
 1. `ArenaFreeList` init `100`, alloc `[0, 30)`, `[30, 50)`, `[50, 80)`, `[80, 100)`.
@@ -501,7 +501,7 @@ Add a deterministic CPU test in `selftest.cpp`:
 
 Build + run `VCS_SELFTEST=1` and verify `0 failure(s)`.
 
-- [ ] **Step 4: Commit Task 3**
+- [x] **Step 4: Commit Task 3**
 ```powershell
 git -C D:/Games/vcs-agent add src/render/world_gpu_types.h third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp src/debug/selftest.cpp
 git -C D:/Games/vcs-agent commit -m "gs: add WorldArena megabuffers, coalescing free-list, and bindless texture registry"
@@ -519,7 +519,7 @@ git -C D:/Games/vcs-agent commit -m "gs: add WorldArena megabuffers, coalescing 
 - Modify: `D:/Games/vcs-agent/third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp`
 - Modify: `D:/Games/vcs-agent/src/debug/selftest.cpp` (headless end-to-end `vs_world_arena` + `ps_world_arena` test on D3D12 & Vulkan!)
 
-- [ ] **Step 1: Add `vs_world_arena` and `ps_world_arena` (`#ifdef BINDLESS_WORLD`) in `src/render/shaders/gs_draw.hlsl`**
+- [x] **Step 1: Add `vs_world_arena` and `ps_world_arena` (`#ifdef BINDLESS_WORLD`) in `src/render/shaders/gs_draw.hlsl`**
 
 Inspect lines `180-497` of `src/render/shaders/gs_draw.hlsl`. Guard bindless resources and arena entrypoints cleanly with `#if BINDLESS_WORLD` so existing `vs_main` / `vs_world` / `vs_lit` / `ps_main` shaders remain 100% untouched on D3D11 / `PS2X_GPU_DRIVEN=0`!
 
@@ -590,7 +590,7 @@ Wait: to avoid code duplication (`sampleTex`, `ps_main` shading math), refactor 
   - In `fetchTexel` / `sampleGather` / `sampleStochastic` / `tex.Sample`: ensure `NonUniformResourceIndex(p.texSlot)` and `NonUniformResourceIndex(p.samplerSlot)` wrap every index into `gBindlessTextures[]` and `gBindlessSamplers[]`.
   - Under `#if BINDLESS_WORLD`, `wrapc` / `fetchTexel` / `sampleBilinear` / `sampleGather` / `sampleStochastic` / `sampleTex` support all non-RT GS modes (`nearest`, `bilinear`, `hw/aniso`, `gather`, `stochastic`, plus `replacement` full-res fetches using `p.texScale` cleanly without branching on RT paths since `s.texIsRt` draws use the standard non-arena path!).
 
-- [ ] **Step 2: Compile `vs_world_arena` & `ps_world_arena` in `src/render/CMakeLists.txt`, `gs_shaders.h`, and `gs_shaders.cpp`**
+- [x] **Step 2: Compile `vs_world_arena` & `ps_world_arena` in `src/render/CMakeLists.txt`, `gs_shaders.h`, and `gs_shaders.cpp`**
 
 Read `D:/Games/vcs-agent/src/render/CMakeLists.txt`, `gs_shaders.h`, and `gs_shaders.cpp` lines relevant to `worldVS` / `drawPS`:
 - Compile:
@@ -601,7 +601,7 @@ Read `D:/Games/vcs-agent/src/render/CMakeLists.txt`, `gs_shaders.h`, and `gs_sha
   - `rhi::ShaderCode worldArenaPS[2][2]{};`
   (Also add `worldArenaVS` / `worldArenaPS` to `src/render/CMakeLists.txt` embed list and load in `gs_shaders.cpp`!)
 
-- [ ] **Step 3: Drive live `VcsWorld` frame execution through `WorldArena` + Bindless Set 1 in `gs_hw.cpp`**
+- [x] **Step 3: Drive live `VcsWorld` frame execution through `WorldArena` + Bindless Set 1 in `gs_hw.cpp`**
 
 In `RhiExecutor::execute(const Frame &f, bool logDraws)`:
 1. Track `++m_arenaFrame; m_vbAlloc.reclaim(m_arenaFrame, 3u); m_ibAlloc.reclaim(m_arenaFrame, 3u);`.
@@ -653,7 +653,7 @@ In `RhiExecutor::execute(const Frame &f, bool logDraws)`:
        - `m_dev.setIndexBuffer(*m_worldIb, true);`
        - `m_dev.drawIndexedInstanced(chunk.indexCount, 1u, chunk.firstIndex, chunk.baseVertex, chunkId);`
 
-- [ ] **Step 4: Add headless `WorldArena` shader + pipeline + bindless verification in `src/debug/selftest.cpp` and verify**
+- [x] **Step 4: Add headless `WorldArena` shader + pipeline + bindless verification in `src/debug/selftest.cpp` and verify**
 
 In `selftest.cpp`:
 - Write a headless test `checkWorldArenaBindless()` running on both D3D12 & Vulkan:
@@ -667,7 +667,7 @@ In `selftest.cpp`:
   ```
   Expected: `0 failure(s)`, `[selftest] ok world arena bindless (D3D12)` and `(Vulkan)`, zero D3D12 debug errors.
 
-- [ ] **Step 5: Commit Task 4**
+- [x] **Step 5: Commit Task 4**
 ```powershell
 git -C D:/Games/vcs-agent add src/render/shaders/gs_draw.hlsl src/render/CMakeLists.txt src/render/gs_shaders.h src/render/gs_shaders.cpp third_party/PS2Recomp/ps2xRuntime/src/lib/gs/gs_hw.cpp src/debug/selftest.cpp
 git -C D:/Games/vcs-agent commit -m "gs: execute VcsWorld draws via WorldArena, GpuChunkMeta, and Set 1 bindless"
@@ -677,7 +677,7 @@ git -C D:/Games/vcs-agent commit -m "gs: execute VcsWorld draws via WorldArena, 
 
 ### Task 5: End-to-End Milestone 2 Verification Gate & Cumulative Review
 
-- [ ] **Step 1: Full verification suite on final M2 code**
+- [x] **Step 1: Full verification suite on final M2 code**
 
 Run all M2 exit checks sequentially and verify clean exit codes & visual/perf outputs:
 1. Build ThinLTO:
@@ -704,6 +704,35 @@ Run all M2 exit checks sequentially and verify clean exit codes & visual/perf ou
    python D:/Games/vcs-agent/tools/cutscene_check.py D:/Games/vcs-agent-build/run/m2_final_cutscene
    ```
 
-- [ ] **Step 2: Cumulative code review and final doc update**
+- [x] **Step 2: Cumulative code review and final doc update**
 - Dispatch a cumulative code-reviewer subagent over `60cc5a3..HEAD`.
 - Fix any flagged issues, re-run verification checks on the final commit, record observed verification results in this plan document, and commit docs.
+
+---
+
+## Execution & Verification Summary (2026-11-29)
+
+All Milestone 2 tasks (Tasks 1–5) landed cleanly on branch `exp/native-cxx`:
+
+- `390b523` — Milestone 2 plan (`2026-11-28-gpu-driven-m2-world-arena-clipping.md`)
+- `43b31bb` — Task 1: RHI `updateBufferRegion`, `copyBuffer`, `drawIndexedInstanced`, `setBindlessSampler`
+- `41e1232` — Task 1 review fixes: D3D11 static CB update guards + Vulkan Set 1 sampler slot reset
+- `773b828` — Task 2: `vs_world` / `nativePosition` homogeneous clip fix (`GON_C3`) + `PS2X_HLE_CLIPPED` default on
+- `6845062` — Task 2 review polish: `SHADER_DEPTH` parity, `tour.py` `[gsdraws]` parser, clipper env flags
+- `4a23347` — Task 3: `WorldArena` megabuffers (`world_gpu_types.h`), `ArenaFreeList`, Set 1 bindless registry & tests
+- `8f9d69a` — Fix: call `endPass()` in `ingestWorldMesh()` before `copyBuffer`/`updateBufferRegion` (fixed D3D12/Vulkan world flicker across all scenes)
+- `6bd45e1` — Task 4: `vs_world_arena` / `ps_world_arena` (`BINDLESS_WORLD=1` DXBC + SPIR-V), `prepareArenaBatch` / `executeArenaNativeDraw`, Vulkan `shaderSampledImageArrayDynamicIndexing`, `Proper_Streaming`-inspired 128-bit texture dedup (`PS2X_HW_TEX_DEDUP`) & 85%/80% gradual trim (`PS2X_HW_ARENA_TRIM`), `TexSlot::backing` cache fix + `[world-arena]` fallback telemetry
+
+### Milestone 2 Exit Gate Measurements (`6bd45e1`, AMD Radeon RX 7700 XT)
+
+1. **Build (`python tools/build.py --opt lto`)**: exit `0` (`vcs.exe` ThinLTO, zero new warnings).
+2. **`VCS_SELFTEST=1 PS2X_RHI_DEBUG=1`**: `[selftest] 0 failure(s)` across CPU unit tests (`ArenaFreeList`, `buildWorldStripIndices`), D3D12 (`0` debug layer errors/warnings), and Vulkan 1.4 (`AMD proprietary driver 26.10.1 (LLPC)`; `vulkan-validationlayers` not installed on host) including `gpu world-arena-bindless`.
+3. **Stress Streaming (`stress_flicker.py`, interior + Ocean Drive sprint + fast car drive, `PS2X_RHI_DEBUG=1 PS2X_HW_ARENA_STATS=1`)**:
+   - D3D12: `arenaDraws=360331 fallback=64(tr=64,rt=0,mesh=0,idx=0,tex=0,cap=0)` (**99.98%** in arena), `chunksResident=2706`, `texDedupHits=2017`, `0` D3D12 errors/warnings, `host_fps=47`, `gs_ms=21.7`, `worker_ms=16.6`.
+   - Vulkan: `arenaDraws=362685 fallback=91(tr=91,rt=0,mesh=0,idx=0,tex=0,cap=0)` (**99.97%** in arena), `chunksResident=2778`, `texDedupHits=1951`, `host_fps=53`, `gs_ms=15.8`, `worker_ms=12.6`, `gl_ms=2.1`.
+   - Contact sheets (`int_`, `sprint_`, `drive_`) visually inspected clean on both backends.
+4. **Missions (`python tools/missions.py --only 45,46,50,55,94 --seconds 30`)**: `5/5 ok` (`45 JER_A3` 33.4 ms, `46 PHI_A1` 33.5 ms, `50 MAR_A1` 33.4 ms, `55 LOU_A1` 33.6 ms, `94 GON_C3` 35.1 ms), `max_vu1_programs=0.0`, `dark_shots=0` (`6` shots each); `094_GON_C3` frames visually verified (`GPU 0.4–0.5 ms`, `HOST 60 fps`).
+5. **Scenes Compare (`scenes.py compare`, `PS2X_GPU_DRIVEN=0 PS2X_HLE_CLIPPER_REF=1` vs M2 defaults)**: `8/8 ok`; static `loading` (`mean=0.08`), `pause_map` (`mean=0.13`); cutscene `worker_ms` `2.7 -> 2.2`, flyover `worker_ms` `3.5 -> 3.0`.
+6. **Intro Cutscene (`cutscene_check.py`)**: `PASS: the sky band from black to 151, its largest step between frames 18 (at most 45)`.
+7. **World Tour (`tour.py --every 6 --limit 12 --settle 2.0`)**: `12/12` points, `0` restarts (`8 ok`, `3 relocated`, `1 falling`, `0 dark`, `0 flicker`, `0 slow`), `frame_ms median 33.3`, `GS-path draws per frame: mean 0.0`, all 36 shots inspected clean.
+8. **Legacy Fallback Smoke (`VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0`, `run.py 18 --hidden`)**: exited cleanly at time limit (`124`), D3D11 active with `0` errors.

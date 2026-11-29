@@ -1396,3 +1396,26 @@ Investigation of Little Havana (`-806.12, -714.98`, `00:17`, 2560x1080 D3D12, `w
   original sign-extends the handler's byte result after `jalr` - the tail call skips that, so it needs a return through
   the original's tail (0x256164) or proof that every handler returns a clean byte.
 - Playtest missions above 100 fps; sprint at 1/240 s (-11%).
+
+---
+
+## 2026-11-29 — GPU-Driven Milestone 2 (`WorldArena`, Bindless Set 1 & Streaming Dedup/Trim)
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`6bd45e1`). See `NATIVE_RENDERER.md` ("GPU-Driven Milestone 2") and `docs/superpowers/plans/2026-11-28-gpu-driven-m2-world-arena-clipping.md` for architecture, flags, and RenderWare 3.7 / `Proper_Streaming` design notes.
+
+### Measured numbers (`PS2X_HW_ARENA_STATS=1`, `PS2X_RHI_DEBUG=1`)
+
+| Test | Backend | Key result |
+|---|---|---|
+| `VCS_SELFTEST=1` | D3D12 + Vulkan 1.4 | `0 failure(s)` (incl. `gpu world-arena` & `gpu world-arena-bindless`); `0` D3D12 debug warnings |
+| Interior + Ocean Drive stress (`stress_flicker.py`) | D3D12 | `arenaDraws=360331`, `fallback=64(tr=64,rt/mesh/idx/tex/cap=0)` (**99.98%** in arena), `chunksResident=2706`, `texDedupHits=2017`, `host_fps=47`, `gs_ms=21.7`, `worker_ms=16.6`, `gl_ms=14.5`, `draws=3533` |
+| Interior + Ocean Drive stress (`stress_flicker.py`) | Vulkan 1.4 | `arenaDraws=362685`, `fallback=91(tr=91,rt/mesh/idx/tex/cap=0)` (**99.97%** in arena), `chunksResident=2778`, `texDedupHits=1951`, `host_fps=53`, `gs_ms=15.8`, `worker_ms=12.6`, `gl_ms=2.1`, `draws=3636` |
+| `missions.py --only 45,46,50,55,94 --seconds 30` | D3D12 | `5/5 ok`, `max_vu1_programs=0.0`, `dark_shots=0`, worst `frame_ms` `33.4–35.1` (`094_GON_C3`: `GPU 0.4–0.5 ms`, `HOST 60 fps`) |
+| `scenes.py compare` (Ref `PS2X_GPU_DRIVEN=0 PS2X_HLE_CLIPPER_REF=1` vs M2) | D3D12 | `8/8 ok`; static `loading=0.08`, `pause_map=0.13`; cutscene `worker_ms 2.7->2.2` / `gl_ms 0.5->0.4`; flyover `worker_ms 3.5->3.0` / `gl_ms 0.7->0.6` |
+| `cutscene_check.py` | D3D12 | `PASS`: sky band black to `151`, max step `18` (`<= 45`) |
+| `tour.py --every 6 --limit 12 --settle 2.0` | D3D12 | `12/12`, `0` restarts (`8 ok`, `3 relocated`, `1 falling`, `0 dark/flicker/slow`), `frame_ms` median `33.3`, `GS-path mean 0.0` |
+| Legacy fallback (`VCS_RHI=d3d11 PS2X_GPU_DRIVEN=0`) | D3D11 | Clean boot into world (`drawn 63 sectors`), `0` errors |
+
+### Frame-time takeaway for Milestone 3–4
+
+In heavy Ocean Drive streaming (`~3,530–3,640` draws/frame), GPU shader execution stays small while `worker_ms` (`12.6–16.6 ms`) and `gs_ms` (`15.8–21.7 ms`) cap `host_fps` at `47–53 fps` because CPU still records and submits individual draw calls. Moving `VcsWorld` into `WorldArena` + Set 1 bindless eliminates per-chunk VB allocation and per-draw texture/constant-buffer updates (`99.97%–99.98%` steady-state coverage) as the prerequisite for Milestone 3 compute frustum/occlusion culling + `ExecuteIndirect` / `vkCmdDrawIndexedIndirectCount`.

@@ -728,6 +728,55 @@ pipelines made, tables, fence waits). To do: main-thread ms on the player's PC i
 does not show AMD's D3D11 cost), scenes compare, the readback of the rig's brightness probe (a wait every frame, as
 on D3D11).
 
+### GPU-Driven Milestone 2: WorldArena, GPU Clipping & Bindless Rendering (2026-11-29)
+
+Follows `docs/superpowers/plans/2026-11-28-gpu-driven-m2-world-arena-clipping.md` (commits `390b523`..`6bd45e1`):
+
+- **RHI extensions (`src/rhi/rhi.h`, `rhi_d3d12.cpp`, `rhi_vulkan.cpp`, `rhi_d3d11.cpp`, `rhi_null.cpp`)**: added
+  `updateBufferRegion`, GPU-side `copyBuffer`, `drawIndexedInstanced` (`firstInstance`), and Set 1 `setBindlessSampler`.
+  - Vulkan requests `VK_API_VERSION_1_4` (falling back to 1.3), enables `VkPhysicalDeviceVulkan12Features` descriptor
+    indexing + `drawIndirectCount`, and enables `shaderSampledImageArrayDynamicIndexing` for `gBindlessSamplers[slot]`.
+  - D3D12 root signature & Vulkan descriptor layout expose `t8..t11` (`kGfxStorageBase`) and Set 1 `s0[16]` to both VS
+    and PS (`D3D12_SHADER_VISIBILITY_ALL`, `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`).
+- **Native GPU clipping parity (`src/render/shaders/gs_draw.hlsl`, `src/game/vcs_hle_world.cpp`)**: `PS2X_HLE_CLIPPED` is
+  on by default (replacing `vcs_vu_clipper.cpp` with `SV_ClipDistance0` near/far clip test + `wClip` perspective weight).
+  `PS2X_HLE_CLIPPER_REF=1` (or `PS2X_HLE_CLIPPED=0`) restores C++ clipper reference mode.
+- **Persistent `WorldArena` & bindless `VcsWorld` draw path (`src/render/world_gpu_types.h`, `gs_hw.cpp`)**:
+  - `m_worldVb` (32 MiB..256 MiB, `Vertex | Storage`, 32-byte `WorldIn`), `m_worldIb` (16 MiB..128 MiB, `Index | Storage`,
+    strip->triangle `uint32` list), `m_chunkMetaBuf` (`t8` `GpuChunkMeta`, 64 B), `m_chunkConstBuf` (`t9`
+    `GpuWorldConstants`, 384 B), and stream 1 `m_chunkIdVb` (`CHUNK_ID` uint32 per instance).
+  - `ArenaFreeList` handles neighbor coalescing, capacity growth (`growArenaBuffer`), and 3-frame deferred reclaim on
+    `MeshDelete` eviction.
+  - `prepareArenaBatch()` performs lookahead `GpuChunkMeta`/`GpuWorldConstants` upload before `MeshCreate`/`TexCreate`
+    boundaries, calling `endPass()` before any `copyBuffer`/`updateBufferRegion` so D3D12/Vulkan pass tracking stays
+    synchronized (fixed world-flicker regression in `8f9d69a`).
+  - `vs_world_arena` / `ps_world_arena[dual][shaderDepth]` (`BINDLESS_WORLD=1`, SM 5.1 DXBC & SPIR-V via
+    `NonUniformResourceIndex` / `NURI`) sample `gBindlessTextures[4096]` (`t0, space1`) and `gBindlessSamplers[16]`
+    (`s0, space1`). Legacy `draw()` retains safe offset readback from `*m_worldVb` on `PS2X_HW_ARENA_FALLBACK=1`, and
+    D3D11/`PS2X_GPU_DRIVEN=0` use the non-arena pipeline cleanly.
+  - `TexCreate` populates `TexSlot::backing` in `m_texCache` (`6bd45e1`) so cached textures lazily acquire Set 1
+    bindless slots instead of falling back (`99.97%–99.98%` of steady-state `VcsWorld` draws hit `executeArenaNativeDraw`).
+- **Streaming & RenderWare 3.7 integration (`Proper_Streaming` + `RenderWare3Docs` / `rwsrc-v3.7.0.2`)**:
+  - `ServerDedup` (`PS2X_HW_TEX_DEDUP`, default on; `0` disables): `render::textureHash128` (`XXH3_128bits`) + dimension/
+    format/mip key deduplicates identical GPU `TexBacking` allocations and Set 1 bindless descriptors via
+    `std::weak_ptr<TexBacking>` (`m_texDedup`, executor thread only; `2017` D3D12 / `1951` Vulkan dedup hits in Ocean Drive
+    streaming stress test).
+  - High-water gradual trim (`PS2X_HW_ARENA_TRIM`, default on; `0` disables): `evictMeshes(true)` trims up to 32 stale
+    (`>300` frames unused) `VcsWorld` chunks/frame above `85%` of `kMaxWorldVbVerts`; `trimBindlessPool()` retires up to
+    32 stale Set 1 bindless slots/frame above `80%` of `maxBindlessTextures` and clears `m_texCache`. Remaining M3/M4
+    `Proper_Streaming` items (`MipStreaming` ms upload budget and distance-based mip cap) await indirect GPU culling.
+  - RenderWare 3.7 cross-reference (`vcs_overrides.cpp`): PS2 VCS uses Rockstar Leeds' custom PDS/VU1 world packets
+    (`VcsWorld`, 32-byte vertices) rather than PC RW's `rpworld` driver, so per-chunk `GpuChunkMeta` (`boundingSphere` +
+    `aabbMin`/`aabbMax` computed in `buildWorldStripIndices`) aligns RW's bounding-sphere/sector culling semantics with M3
+    GPU compute culling & `ExecuteIndirect`/`vkCmdDrawIndexedIndirectCount`.
+- **Environment variables (M2):**
+  - `PS2X_GPU_DRIVEN=0`: disable GPU-driven arena/bindless setup (`m_gpuWorldReady=false`), keep legacy VB/per-draw path.
+  - `PS2X_HW_ARENA_FALLBACK=1`: force `VcsWorld` draws through `draw()` (reads `*m_worldVb` with vertex byte offset).
+  - `PS2X_HW_TEX_DEDUP=0`: disable 128-bit content deduplication across `m_textures`.
+  - `PS2X_HW_ARENA_TRIM=0`: disable 85%/80% gradual arena/bindless trim.
+  - `PS2X_HW_ARENA_STATS=1`: log `[world-arena]` metrics every 5 s (`arenaDraws`, `fallback(tr,rt,mesh,idx,tex,cap)`,
+    `chunksResident`, `vb%`, `ib%`, `bindless`, `texDedupHits`).
+
 ## Verification
 
 - Every stage: the stage 0 capture diff over the reference scenes; perf CSV
