@@ -41,6 +41,51 @@ namespace render
     static_assert(sizeof(GpuWorldConstants) == 384u && (sizeof(GpuWorldConstants) % 16u) == 0u);
     static_assert(alignof(GpuWorldConstants) == 16u);
 
+    struct GpuDrawIndexedArgs
+    {
+        uint32_t indexCount = 0;
+        uint32_t instanceCount = 0;
+        uint32_t firstIndex = 0;
+        int32_t baseVertex = 0;
+        uint32_t startInstance = 0;
+    };
+    static_assert(sizeof(GpuDrawIndexedArgs) == 20u);
+
+    struct alignas(16) GpuCullCandidate
+    {
+        uint32_t chunkId = 0;
+        uint32_t visSlot = 0;
+        uint32_t bucketId = 0;
+        uint32_t flags = 0;
+    };
+    static_assert(sizeof(GpuCullCandidate) == 16u);
+
+    struct alignas(16) GpuHiZParams
+    {
+        uint32_t srcWidth = 0;
+        uint32_t srcHeight = 0;
+        uint32_t dstWidth = 0;
+        uint32_t dstHeight = 0;
+    };
+    static_assert(sizeof(GpuHiZParams) == 16u);
+
+    struct alignas(16) GpuCullParams
+    {
+        float screenParams[4]{};   // targetW, targetH, pixelCentreOffset, 0
+        float hizDims[4]{};        // hizW, hizH, maxMip, depthBias
+        uint32_t counts[4]{};      // candCount, retryCapacity, flags, bucketCount
+        uint32_t bucketArgBase[8]{};
+    };
+    static_assert(sizeof(GpuCullParams) == 80u);
+
+    inline uint32_t calcMipLevels(uint32_t width, uint32_t height)
+    {
+        uint32_t mips = 1u;
+        for (uint32_t s = width > height ? width : height; s > 1u; s >>= 1u)
+            ++mips;
+        return mips;
+    }
+
     // First-fit free-list allocator over [0, capacity) with sorted neighbor coalescing and frame-deferred reclaim.
     class ArenaFreeList
     {

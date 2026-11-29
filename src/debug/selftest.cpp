@@ -374,6 +374,12 @@ namespace vcs
             return fails;
         }
 
+        int checkGpuM2Rhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
+        int checkWorldArenaRhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
+        int checkWorldArenaBindless(rhi::Device &dev, rhi::Backend bk);
+        int checkHiZPipeline(rhi::Device &dev, rhi::Backend bk);
+        int checkGpuCullPipeline(rhi::Device &dev, rhi::Backend bk);
+
         // Headless GPU smoke test for compute -> storage texture & UAV barrier -> indirect indexed draw with bindless sampling.
         int checkGpuComputeIndirect()
         {
@@ -534,6 +540,8 @@ namespace vcs
                     fails += checkGpuM2Rhi(*dev, bk, *gp);
                     fails += checkWorldArenaRhi(*dev, bk, *gp);
                     fails += checkWorldArenaBindless(*dev, bk);
+                    fails += checkHiZPipeline(*dev, bk);
+                    fails += checkGpuCullPipeline(*dev, bk);
                 }
                 else
                     ++fails;
@@ -1050,6 +1058,469 @@ namespace vcs
 
             dev.unregisterBindlessTexture(slot);
             dev.setBindlessSampler(0u, nullptr);
+            return ok ? 0 : 1;
+        }
+
+        // Milestone 3 Hi-Z check: clear an odd-sized 15x11 D32F target to far 0.25f, overwrite [0..12, 0..8] to
+        // near 0.90f, downsample via cs_hiz_mip0 + cs_hiz_downsample down to 1x1 (mip 3), and verify via SampleLevel
+        // that mip 3 conservatively preserves the odd-edge 0.25f minimum (chunk at 0.50f is NOT culled), while
+        // overwriting the full 15x11 target to 0.90f raises mip 3 to 0.90f and DOES cull the 0.50f chunk.
+        int checkHiZPipeline(rhi::Device &dev, rhi::Backend bk)
+        {
+            const auto &sh = render::gsShaders(bk);
+            if (!sh.hizMip0CS.data || !sh.hizDownsampleCS.data || !sh.gpuCullPass1CS.data || !sh.quadVS.data ||
+                !sh.fillDepthPS.data || !sh.worldArenaVS.data || !sh.worldArenaPS[0][0].data)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu hiz (%s) stage=shaders\n", rhi::backendName(bk));
+                return 1;
+            }
+            auto csMip0 = dev.createComputePipeline({sh.hizMip0CS, "selftest hiz mip0"});
+            auto csDown = dev.createComputePipeline({sh.hizDownsampleCS, "selftest hiz down"});
+            auto csCull = dev.createComputePipeline({sh.gpuCullPass1CS, "selftest hiz cull"});
+
+            rhi::PipelineDesc depthFd{};
+            depthFd.vertex = sh.quadVS;
+            depthFd.pixel = sh.fillDepthPS;
+            depthFd.topology = rhi::Topology::TriangleStrip;
+            depthFd.depth.test = true;
+            depthFd.depth.write = true;
+            depthFd.depth.func = rhi::Compare::Always;
+            depthFd.blend.writeMask = 0u;
+            depthFd.name = "selftest hiz fill depth";
+            auto pDepthFill = dev.createPipeline(depthFd);
+
+            rhi::PipelineDesc arenaPd{};
+            arenaPd.vertex = sh.worldArenaVS;
+            arenaPd.pixel = sh.worldArenaPS[0][0];
+            arenaPd.attributes = {
+                {"POSITION", 0, rhi::VertexFormat::Float3, 0, 0, false},
+                {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12, 0, false},
+                {"COLOR", 0, rhi::VertexFormat::UInt1, 24, 0, false},
+                {"CHUNK_ID", 0, rhi::VertexFormat::UInt1, 0, 1, true},
+            };
+            arenaPd.stride = 32;
+            arenaPd.instanceStride = 4;
+            arenaPd.topology = rhi::Topology::Triangles;
+            arenaPd.depthClip = false;
+            arenaPd.bindless = true;
+            arenaPd.name = "selftest hiz probe";
+            auto pArena = dev.createPipeline(arenaPd);
+
+            constexpr uint32_t W = 15u, H = 11u;
+            const uint32_t hizMips = render::calcMipLevels(W, H);
+            auto depthTex = dev.createTexture({W, H, rhi::Format::D32F, rhi::UsageDepth | rhi::UsageSampled, "st hiz depth", 1, 1});
+            auto hizTex = dev.createTexture({W, H, rhi::Format::R32F, rhi::UsageSampled | rhi::UsageStorage, "st hiz r32f", 1, hizMips});
+            auto probeRt = dev.createTexture({W, H, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st hiz out", 1, 1});
+            if (!csMip0 || !csDown || !csCull || !pDepthFill || !pArena || !depthTex || !hizTex || !probeRt ||
+                hizTex->desc().mipLevels < 4u)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu hiz (%s) stage=create mips=%u\n", rhi::backendName(bk),
+                             hizTex ? hizTex->desc().mipLevels : 0u);
+                return 1;
+            }
+
+            struct QuadConsts { float rect[4], uvRect[4], color[4], params[4]; };
+            struct ArenaV { float x, y, z, u, v, q; uint32_t col, pad; };
+            auto quadCb = dev.createBuffer({sizeof(QuadConsts), rhi::BufferUsage::Constant, true, "st hiz qcb"});
+            auto hizCb = dev.createBuffer({sizeof(render::GpuHiZParams), rhi::BufferUsage::Constant, true, "st hiz cb"});
+            auto cullCb = dev.createBuffer({sizeof(render::GpuCullParams), rhi::BufferUsage::Constant, true, "st hiz ccb"});
+            auto drawCb = dev.createBuffer({384u, rhi::BufferUsage::Constant, true, "st hiz dcb"});
+            const ArenaV verts[4] = {
+                {0.0f, 0.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                {15.0f, 0.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                {0.0f, 11.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                {15.0f, 11.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+            };
+            const uint32_t idx[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+            auto vb = dev.createBuffer({sizeof(verts), rhi::BufferUsage::Vertex, false, "st hiz vb"}, verts);
+            auto ib = dev.createBuffer({sizeof(idx), rhi::BufferUsage::Index, false, "st hiz ib"}, idx);
+
+            render::GpuChunkMeta meta{};
+            meta.aabbMin[0] = 0.0f; meta.aabbMin[1] = 0.0f; meta.aabbMin[2] = 0.5f;
+            meta.aabbMax[0] = 15.0f; meta.aabbMax[1] = 11.0f; meta.aabbMax[2] = 0.5f;
+            meta.indexCount = 6u;
+            render::GpuWorldConstants wc{};
+            wc.nat[0][0] = 1.0f; wc.nat[1][1] = 1.0f; wc.nat[2][2] = 1.0f; wc.nat[3][3] = 1.0f;
+            wc.nat[7][0] = wc.nat[7][1] = wc.nat[7][2] = wc.nat[7][3] = 1.0f;
+            wc.nat[9][0] = wc.nat[9][1] = wc.nat[9][2] = wc.nat[9][3] = 255.0f;
+            wc.nat[14][3] = 1.0f;
+            wc.nat31[2] = 1.0f;
+            wc.blendCPremul[0] = 1;
+            render::GpuCullCandidate cand{0u, 0u, 0u, 0u};
+            const uint32_t zeroUint = 0u;
+            auto metaBuf = dev.createBuffer({sizeof(meta), rhi::BufferUsage::Storage, false, "st hiz meta", sizeof(meta)}, &meta);
+            auto constBuf = dev.createBuffer({sizeof(wc), rhi::BufferUsage::Storage, false, "st hiz consts", sizeof(wc)}, &wc);
+            auto candBuf = dev.createBuffer({sizeof(cand), rhi::BufferUsage::Storage, false, "st hiz cands", sizeof(cand)}, &cand);
+            auto roDummy = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "st hiz rodummy", 4u});
+            auto argsBuf = dev.createBuffer({sizeof(render::GpuDrawIndexedArgs), rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st hiz args", sizeof(render::GpuDrawIndexedArgs)});
+            auto cntBuf = dev.createBuffer({16u, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st hiz cnt", 4u});
+            auto visIdsBuf = dev.createBuffer({16u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "st hiz vids", 4u});
+            auto rwDummy = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "st hiz rwdummy", 4u});
+
+            float drawBufData[96]{};
+            drawBufData[0] = float(W); drawBufData[1] = float(H);
+            dev.updateBuffer(*drawCb, drawBufData, sizeof(drawBufData));
+
+            auto runCase = [&](float fillRight, float fillBottom, bool expectVisible) -> bool {
+                rhi::PassDesc dp{};
+                dp.color = probeRt.get();
+                dp.depth = depthTex.get();
+                dp.clearColor = true;
+                dp.clearDepth = true;
+                dp.clearDepthValue = 0.25f;
+                dp.name = "st hiz depth setup";
+                dev.beginPass(dp);
+                QuadConsts qc{{-1.0f, 1.0f, fillRight, fillBottom}, {0, 0, 1, 1}, {0, 0, 0, 0}, {0.9f, 0, 0, 0}};
+                dev.updateBuffer(*quadCb, &qc, sizeof(qc));
+                dev.setPipeline(*pDepthFill);
+                dev.setConstants(0u, *quadCb);
+                dev.draw(4u, 0u);
+                dev.endPass();
+
+                // Build Hi-Z chain (mip 0 .. maxMip)
+                dev.setStorageTexture(1u, nullptr, 0u, true);
+                dev.setStorageTexture(0u, depthTex.get(), ~0u, true);
+                dev.setStorageTexture(0u, hizTex.get(), 0u, false);
+                render::GpuHiZParams hp{W, H, W, H};
+                dev.updateBuffer(*hizCb, &hp, sizeof(hp));
+                dev.setComputePipeline(csMip0.get());
+                dev.setComputeConstants(0u, hizCb.get());
+                dev.dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+                dev.uavBarrier(nullptr, hizTex.get());
+
+                uint32_t mw = W, mh = H;
+                const uint32_t mips = hizTex->desc().mipLevels;
+                for (uint32_t m = 0u; m + 1u < mips; ++m)
+                {
+                    const uint32_t nw = std::max(1u, mw >> 1u);
+                    const uint32_t nh = std::max(1u, mh >> 1u);
+                    render::GpuHiZParams dp2{mw, mh, nw, nh};
+                    dev.updateBuffer(*hizCb, &dp2, sizeof(dp2));
+                    dev.setStorageTexture(0u, hizTex.get(), m, true);
+                    dev.setStorageTexture(0u, hizTex.get(), m + 1u, false);
+                    dev.setComputePipeline(csDown.get());
+                    dev.setComputeConstants(0u, hizCb.get());
+                    dev.dispatch((nw + 7u) / 8u, (nh + 7u) / 8u, 1u);
+                    dev.uavBarrier(nullptr, hizTex.get());
+                    mw = nw;
+                    mh = nh;
+                }
+
+                // Clear compute RW slots before binding hizTex full SRV & cull buffers
+                dev.setStorageTexture(0u, nullptr, 0u, false);
+                dev.updateBufferRegion(*cntBuf, 0u, &zeroUint, sizeof(zeroUint));
+                render::GpuCullParams cp{};
+                cp.screenParams[0] = float(W); cp.screenParams[1] = float(H);
+                cp.hizDims[0] = float(W); cp.hizDims[1] = float(H);
+                cp.hizDims[2] = float(mips - 1u); cp.hizDims[3] = 1e-4f;
+                cp.counts[0] = 1u; cp.counts[1] = 1u; cp.counts[2] = 1u | 8u; cp.counts[3] = 1u; // singlePassHiZ=1
+                dev.updateBuffer(*cullCb, &cp, sizeof(cp));
+                dev.setComputePipeline(csCull.get());
+                dev.setComputeConstants(0u, cullCb.get());
+                dev.setStorageTexture(0u, hizTex.get(), ~0u, true);
+                dev.setStorageBuffer(0u, metaBuf.get(), true);
+                dev.setStorageBuffer(1u, constBuf.get(), true);
+                dev.setStorageBuffer(2u, candBuf.get(), true);
+                dev.setStorageBuffer(3u, roDummy.get(), true);
+                dev.setStorageBuffer(0u, argsBuf.get(), false);
+                dev.setStorageBuffer(1u, cntBuf.get(), false);
+                dev.setStorageBuffer(2u, visIdsBuf.get(), false);
+                dev.setStorageBuffer(3u, rwDummy.get(), false);
+                dev.dispatch(1u, 1u, 1u);
+                dev.uavBarrier(argsBuf.get());
+                dev.uavBarrier(cntBuf.get());
+                dev.uavBarrier(visIdsBuf.get());
+
+                rhi::PassDesc drawPass{};
+                drawPass.color = probeRt.get();
+                drawPass.clearColor = true;
+                drawPass.name = "st hiz draw";
+                dev.beginPass(drawPass);
+                dev.setPipeline(*pArena);
+                dev.setConstants(0u, *drawCb);
+                dev.setGraphicsStorageBuffer(0u, metaBuf.get());
+                dev.setGraphicsStorageBuffer(1u, constBuf.get());
+                dev.setVertexBufferSlot(0u, vb.get(), 0u, 32u);
+                dev.setVertexBufferSlot(1u, visIdsBuf.get(), 0u, 4u);
+                dev.setIndexBuffer(*ib, true);
+                dev.drawIndexedIndirectCount(*argsBuf, 0u, *cntBuf, 0u, 1u, sizeof(render::GpuDrawIndexedArgs));
+                dev.endPass();
+
+                std::vector<uint8_t> px(W * H * 4u, 0u);
+                if (!dev.readTexture(*probeRt, 0u, 0u, W, H, px.data(), W * 4u))
+                    return false;
+                const size_t mid = ((H / 2u) * W + (W / 2u)) * 4u;
+                return expectVisible ? (px[mid + 1] > 200u) : (px[mid + 1] < 10u);
+            };
+
+            const bool oddEdgeOk = runCase(13.0f / 15.0f * 2.0f - 1.0f, 1.0f - 9.0f / 11.0f * 2.0f, true);
+            const bool fullCovOk = runCase(1.0f, -1.0f, false);
+            const bool ok = oddEdgeOk && fullCovOk;
+            std::fprintf(stderr, "[selftest] %s gpu hiz (%s): oddEdge=%d fullCov=%d\n", ok ? "ok  " : "FAIL",
+                         rhi::backendName(bk), int(oddEdgeOk), int(fullCovOk));
+            return ok ? 0 : 1;
+        }
+
+        // Milestone 3 Two-Pass GPU Cull check: Pass 1 draws occluder + near-plane straddling chunk while rejecting
+        // off-frustum chunk; Hi-Z captures occluder (0.8); Pass 2 culls behind-wall chunk (0.2) and recovers
+        // newly-disoccluded chunk (0.5) in the same frame; cs_update_vis persists visibility into Frame 1 Pass 1.
+        int checkGpuCullPipeline(rhi::Device &dev, rhi::Backend bk)
+        {
+            const auto &sh = render::gsShaders(bk);
+            if (!sh.hizMip0CS.data || !sh.hizDownsampleCS.data || !sh.gpuCullPass1CS.data || !sh.gpuCullPass2CS.data ||
+                !sh.gpuUpdateVisCS.data || !sh.worldArenaVS.data || !sh.worldArenaPS[0][0].data)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu cull (%s) stage=shaders\n", rhi::backendName(bk));
+                return 1;
+            }
+            auto csMip0 = dev.createComputePipeline({sh.hizMip0CS, "st cull mip0"});
+            auto csDown = dev.createComputePipeline({sh.hizDownsampleCS, "st cull down"});
+            auto csP1 = dev.createComputePipeline({sh.gpuCullPass1CS, "st cull p1"});
+            auto csP2 = dev.createComputePipeline({sh.gpuCullPass2CS, "st cull p2"});
+            auto csUpd = dev.createComputePipeline({sh.gpuUpdateVisCS, "st cull upd"});
+
+            rhi::PipelineDesc arenaPd{};
+            arenaPd.vertex = sh.worldArenaVS;
+            arenaPd.pixel = sh.worldArenaPS[0][0];
+            arenaPd.attributes = {
+                {"POSITION", 0, rhi::VertexFormat::Float3, 0, 0, false},
+                {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12, 0, false},
+                {"COLOR", 0, rhi::VertexFormat::UInt1, 24, 0, false},
+                {"CHUNK_ID", 0, rhi::VertexFormat::UInt1, 0, 1, true},
+            };
+            arenaPd.stride = 32;
+            arenaPd.instanceStride = 4;
+            arenaPd.topology = rhi::Topology::Triangles;
+            arenaPd.depth.test = true;
+            arenaPd.depth.write = true;
+            arenaPd.depth.func = rhi::Compare::GreaterEqual;
+            arenaPd.depthClip = false;
+            arenaPd.bindless = true;
+            arenaPd.name = "st cull arena";
+            auto pArena = dev.createPipeline(arenaPd);
+
+            arenaPd.depth.test = false;
+            arenaPd.depth.write = false;
+            arenaPd.name = "st cull arena no-depth";
+            auto pArenaNoDepth = dev.createPipeline(arenaPd);
+
+            constexpr uint32_t W = 64u, H = 64u;
+            const uint32_t hizMips = render::calcMipLevels(W, H);
+            auto colorRt0 = dev.createTexture({W, H, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st cull rt0", 1, 1});
+            auto colorRt1 = dev.createTexture({W, H, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st cull rt1", 1, 1});
+            auto depthTex = dev.createTexture({W, H, rhi::Format::D32F, rhi::UsageDepth | rhi::UsageSampled, "st cull depth", 1, 1});
+            auto hizTex = dev.createTexture({W, H, rhi::Format::R32F, rhi::UsageSampled | rhi::UsageStorage, "st cull hiz", 1, hizMips});
+            if (!csMip0 || !csDown || !csP1 || !csP2 || !csUpd || !pArena || !pArenaNoDepth || !colorRt0 || !colorRt1 ||
+                !depthTex || !hizTex)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu cull (%s) stage=create\n", rhi::backendName(bk));
+                return 1;
+            }
+
+            struct ArenaV { float x, y, z, u, v, q; uint32_t col, pad; };
+            std::vector<ArenaV> allVerts;
+            std::vector<uint32_t> allIdx;
+            render::GpuChunkMeta metas[5]{};
+            render::GpuWorldConstants consts[5]{};
+            auto addChunk = [&](uint32_t ci, float x0, float y0, float x1, float y1, float z, uint32_t abgr128,
+                                float clipZRowX, float clipZW) {
+                const uint32_t baseV = static_cast<uint32_t>(allVerts.size());
+                const uint32_t firstI = static_cast<uint32_t>(allIdx.size());
+                allVerts.push_back({x0, y0, z, 0, 0, 1, abgr128, 0});
+                allVerts.push_back({x1, y0, z, 0, 0, 1, abgr128, 0});
+                allVerts.push_back({x0, y1, z, 0, 0, 1, abgr128, 0});
+                allVerts.push_back({x1, y1, z, 0, 0, 1, abgr128, 0});
+                const uint32_t quadIdx[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+                allIdx.insert(allIdx.end(), quadIdx, quadIdx + 6);
+                metas[ci].aabbMin[0] = x0; metas[ci].aabbMin[1] = y0; metas[ci].aabbMin[2] = z;
+                metas[ci].aabbMax[0] = x1; metas[ci].aabbMax[1] = y1; metas[ci].aabbMax[2] = z;
+                metas[ci].firstIndex = firstI;
+                metas[ci].indexCount = 6u;
+                metas[ci].baseVertex = static_cast<int32_t>(baseV);
+                consts[ci].nat[0][0] = 1.0f; consts[ci].nat[1][1] = 1.0f; consts[ci].nat[2][2] = 1.0f; consts[ci].nat[3][3] = 1.0f;
+                consts[ci].nat[7][0] = consts[ci].nat[7][1] = consts[ci].nat[7][2] = consts[ci].nat[7][3] = 1.0f;
+                consts[ci].nat[9][0] = consts[ci].nat[9][1] = consts[ci].nat[9][2] = consts[ci].nat[9][3] = 255.0f;
+                consts[ci].nat[11][2] = clipZRowX;
+                consts[ci].nat[14][2] = clipZW;
+                consts[ci].nat[14][3] = 1.0f;
+                consts[ci].nat31[2] = 1.0f;
+                consts[ci].blendCPremul[0] = 1;
+            };
+            addChunk(0u, 8.0f, 8.0f, 56.0f, 56.0f, 0.8f, 0x8000FF00u, 0.0f, 0.0f);   // Green occluder
+            addChunk(1u, 18.0f, 18.0f, 30.0f, 30.0f, 0.2f, 0x800000FFu, 0.0f, 0.0f); // Red occluded (12x12 -> mip4 inside [8..56])
+            addChunk(2u, 2.0f, 2.0f, 6.0f, 6.0f, 0.5f, 0x80FF0000u, 0.0f, 0.0f);     // Blue disoccluded
+            addChunk(3u, 80.0f, 80.0f, 90.0f, 90.0f, 0.5f, 0x80FF00FFu, 0.0f, 0.0f); // Off-screen frustum culled
+            addChunk(4u, 58.0f, 2.0f, 62.0f, 6.0f, 0.6f, 0x8000FFFFu, 0.25f, -16.0f); // Near-plane straddling yellow (x=60..62 passes clip)
+
+            const render::GpuCullCandidate cands[5] = {
+                {0u, 0u, 0u, 0u}, {1u, 1u, 0u, 0u}, {2u, 2u, 0u, 0u}, {3u, 3u, 0u, 0u}, {4u, 4u, 0u, 0u}
+            };
+            const uint32_t initVis[8] = {1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u};
+
+            auto vb = dev.createBuffer({allVerts.size() * sizeof(ArenaV), rhi::BufferUsage::Vertex, false, "st cull vb"}, allVerts.data());
+            auto ib = dev.createBuffer({allIdx.size() * sizeof(uint32_t), rhi::BufferUsage::Index, false, "st cull ib"}, allIdx.data());
+            auto metaBuf = dev.createBuffer({sizeof(metas), rhi::BufferUsage::Storage, false, "st cull meta", sizeof(render::GpuChunkMeta)}, metas);
+            auto constBuf = dev.createBuffer({sizeof(consts), rhi::BufferUsage::Storage, false, "st cull consts", sizeof(render::GpuWorldConstants)}, consts);
+            auto candBuf = dev.createBuffer({sizeof(cands), rhi::BufferUsage::Storage, false, "st cull cands", sizeof(render::GpuCullCandidate)}, cands);
+            auto visBuf = dev.createBuffer({sizeof(initVis), rhi::BufferUsage::Storage, false, "st cull vis", 4u}, initVis);
+            auto retryBuf = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "st cull retry", 4u});
+            auto argsBuf = dev.createBuffer({16u * sizeof(render::GpuDrawIndexedArgs), rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cull args", sizeof(render::GpuDrawIndexedArgs)});
+            auto cntBuf = dev.createBuffer({32u, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cull cnt", 4u});
+            auto visIdsBuf = dev.createBuffer({64u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "st cull vids", 4u});
+            auto drawCb = dev.createBuffer({384u, rhi::BufferUsage::Constant, true, "st cull dcb"});
+            auto cullCb = dev.createBuffer({sizeof(render::GpuCullParams), rhi::BufferUsage::Constant, true, "st cull ccb"});
+            auto hizCb = dev.createBuffer({sizeof(render::GpuHiZParams), rhi::BufferUsage::Constant, true, "st cull hcb"});
+
+            float drawBufData[96]{};
+            drawBufData[0] = float(W); drawBufData[1] = float(H);
+            dev.updateBuffer(*drawCb, drawBufData, sizeof(drawBufData));
+
+            const uint32_t zeroCnt[2] = {0u, 0u};
+            const uint32_t zeroOne = 0u;
+            dev.updateBufferRegion(*cntBuf, 0u, zeroCnt, sizeof(zeroCnt));
+            dev.updateBufferRegion(*retryBuf, 0u, &zeroOne, sizeof(zeroOne));
+
+            render::GpuCullParams cp{};
+            cp.screenParams[0] = float(W); cp.screenParams[1] = float(H);
+            cp.hizDims[0] = float(W); cp.hizDims[1] = float(H);
+            cp.hizDims[2] = float(hizTex->desc().mipLevels - 1u); cp.hizDims[3] = 1e-4f;
+            cp.counts[0] = 5u; cp.counts[1] = 15u; cp.counts[2] = 1u; cp.counts[3] = 1u; // enableHiZ=1
+            dev.updateBuffer(*cullCb, &cp, sizeof(cp));
+
+            dev.setComputePipeline(csP1.get());
+            dev.setComputeConstants(0u, cullCb.get());
+            dev.setStorageTexture(0u, nullptr, 0u, true);
+            dev.setStorageTexture(0u, nullptr, 0u, false);
+            dev.setStorageBuffer(0u, metaBuf.get(), true);
+            dev.setStorageBuffer(1u, constBuf.get(), true);
+            dev.setStorageBuffer(2u, candBuf.get(), true);
+            dev.setStorageBuffer(3u, visBuf.get(), true);
+            dev.setStorageBuffer(0u, argsBuf.get(), false);
+            dev.setStorageBuffer(1u, cntBuf.get(), false);
+            dev.setStorageBuffer(2u, visIdsBuf.get(), false);
+            dev.setStorageBuffer(3u, retryBuf.get(), false);
+            dev.dispatch(1u, 1u, 1u);
+            dev.uavBarrier(argsBuf.get());
+            dev.uavBarrier(cntBuf.get());
+            dev.uavBarrier(visIdsBuf.get());
+            dev.uavBarrier(retryBuf.get());
+
+            auto bindArenaPass = [&](rhi::Texture &rt, rhi::Pipeline &pipe, bool clr) {
+                rhi::PassDesc p{};
+                p.color = &rt;
+                p.depth = depthTex.get();
+                p.clearColor = clr;
+                p.clearDepth = clr;
+                p.clearDepthValue = 0.0f;
+                p.name = clr ? "st cull p1" : "st cull p2";
+                dev.beginPass(p);
+                dev.setPipeline(pipe);
+                dev.setConstants(0u, *drawCb);
+                dev.setGraphicsStorageBuffer(0u, metaBuf.get());
+                dev.setGraphicsStorageBuffer(1u, constBuf.get());
+                dev.setVertexBufferSlot(0u, vb.get(), 0u, 32u);
+                dev.setVertexBufferSlot(1u, visIdsBuf.get(), 0u, 4u);
+                dev.setIndexBuffer(*ib, true);
+            };
+
+            bindArenaPass(*colorRt0, *pArena, true);
+            dev.drawIndexedIndirectCount(*argsBuf, 0u, *cntBuf, 0u, 5u, sizeof(render::GpuDrawIndexedArgs));
+            dev.endPass();
+
+            // Build Frame 0 Hi-Z pyramid
+            dev.setStorageBuffer(3u, nullptr, true);
+            dev.setStorageBuffer(3u, nullptr, false);
+            dev.setStorageTexture(0u, depthTex.get(), ~0u, true);
+            dev.setStorageTexture(0u, hizTex.get(), 0u, false);
+            render::GpuHiZParams hp{W, H, W, H};
+            dev.updateBuffer(*hizCb, &hp, sizeof(hp));
+            dev.setComputePipeline(csMip0.get());
+            dev.setComputeConstants(0u, hizCb.get());
+            dev.dispatch(W / 8u, H / 8u, 1u);
+            dev.uavBarrier(nullptr, hizTex.get());
+            uint32_t mw = W, mh = H;
+            for (uint32_t m = 0u; m + 1u < hizTex->desc().mipLevels; ++m)
+            {
+                const uint32_t nw = std::max(1u, mw >> 1u), nh = std::max(1u, mh >> 1u);
+                render::GpuHiZParams dhp{mw, mh, nw, nh};
+                dev.updateBuffer(*hizCb, &dhp, sizeof(dhp));
+                dev.setStorageTexture(0u, hizTex.get(), m, true);
+                dev.setStorageTexture(0u, hizTex.get(), m + 1u, false);
+                dev.setComputePipeline(csDown.get());
+                dev.setComputeConstants(0u, hizCb.get());
+                dev.dispatch(std::max(1u, (nw + 7u) / 8u), std::max(1u, (nh + 7u) / 8u), 1u);
+                dev.uavBarrier(nullptr, hizTex.get());
+                mw = nw; mh = nh;
+            }
+            dev.setStorageTexture(0u, nullptr, 0u, false);
+
+            // Pass 2 disocclusion re-test writing into bucket offset 5 (resetting count buffer first).
+            // Use pArenaNoDepth so if Hi-Z failed to cull Red, Red overwrites Green at (24, 24).
+            dev.updateBufferRegion(*cntBuf, 0u, zeroCnt, sizeof(zeroCnt));
+            cp.bucketArgBase[0] = 5u;
+            dev.updateBuffer(*cullCb, &cp, sizeof(cp));
+            dev.setComputePipeline(csP2.get());
+            dev.setComputeConstants(0u, cullCb.get());
+            dev.setStorageTexture(0u, hizTex.get(), ~0u, true);
+            dev.setStorageBuffer(0u, metaBuf.get(), true);
+            dev.setStorageBuffer(1u, constBuf.get(), true);
+            dev.setStorageBuffer(2u, candBuf.get(), true);
+            dev.setStorageBuffer(3u, retryBuf.get(), true);
+            dev.setStorageBuffer(0u, argsBuf.get(), false);
+            dev.setStorageBuffer(1u, cntBuf.get(), false);
+            dev.setStorageBuffer(2u, visIdsBuf.get(), false);
+            dev.setStorageBuffer(3u, visBuf.get(), false);
+            dev.dispatch(1u, 1u, 1u);
+            dev.uavBarrier(argsBuf.get());
+            dev.uavBarrier(cntBuf.get());
+            dev.uavBarrier(visIdsBuf.get());
+            dev.uavBarrier(visBuf.get());
+
+            bindArenaPass(*colorRt0, *pArenaNoDepth, false);
+            dev.drawIndexedIndirectCount(*argsBuf, 5u * sizeof(render::GpuDrawIndexedArgs), *cntBuf, 0u, 5u,
+                                         sizeof(render::GpuDrawIndexedArgs));
+            dev.endPass();
+
+            // Update vis history + verify Frame 1 Pass 1 auto-promotes Blue (Chunk 2) cleanly without Pass 2!
+            dev.setComputePipeline(csUpd.get());
+            dev.setComputeConstants(0u, cullCb.get());
+            dev.setStorageBuffer(3u, visBuf.get(), false);
+            dev.dispatch(1u, 1u, 1u);
+            dev.uavBarrier(visBuf.get());
+
+            dev.setStorageBuffer(3u, nullptr, false);
+            dev.setStorageTexture(0u, nullptr, 0u, true);
+            dev.updateBufferRegion(*cntBuf, 0u, zeroCnt, sizeof(zeroCnt));
+            dev.updateBufferRegion(*retryBuf, 0u, &zeroOne, sizeof(zeroOne));
+            cp.bucketArgBase[0] = 0u;
+            dev.updateBuffer(*cullCb, &cp, sizeof(cp));
+            dev.setComputePipeline(csP1.get());
+            dev.setComputeConstants(0u, cullCb.get());
+            dev.setStorageBuffer(3u, visBuf.get(), true);
+            dev.setStorageBuffer(3u, retryBuf.get(), false);
+            dev.dispatch(1u, 1u, 1u);
+            dev.uavBarrier(argsBuf.get());
+            dev.uavBarrier(cntBuf.get());
+            dev.uavBarrier(visIdsBuf.get());
+
+            bindArenaPass(*colorRt1, *pArena, true);
+            dev.drawIndexedIndirectCount(*argsBuf, 0u, *cntBuf, 0u, 5u, sizeof(render::GpuDrawIndexedArgs));
+            dev.endPass();
+
+            std::vector<uint8_t> px0(W * H * 4u, 0u), px1(W * H * 4u, 0u);
+            const bool r0 = dev.readTexture(*colorRt0, 0u, 0u, W, H, px0.data(), W * 4u);
+            const bool r1 = dev.readTexture(*colorRt1, 0u, 0u, W, H, px1.data(), W * 4u);
+            auto pxAt = [&](const std::vector<uint8_t> &buf, uint32_t x, uint32_t y) {
+                return &buf[(y * W + x) * 4u];
+            };
+            const bool p1OccOk = r0 && pxAt(px0, 24, 24)[0] < 5u && pxAt(px0, 24, 24)[1] > 200u; // Green kept, Red occluded in Hi-Z
+            const bool p2DisoccOk = r0 && pxAt(px0, 4, 4)[2] > 200u;                              // Blue recovered in Pass 2
+            const bool nearOk = r0 && pxAt(px0, 61, 4)[0] > 200u && pxAt(px0, 61, 4)[1] > 200u;    // Yellow near-straddle forced in P1
+            const bool f1PromotedOk = r1 && pxAt(px1, 4, 4)[2] > 200u;                             // Chunk 2 promoted to F1 Pass 1!
+            const bool ok = p1OccOk && p2DisoccOk && nearOk && f1PromotedOk;
+            std::fprintf(stderr, "[selftest] %s gpu cull (%s): p1Occ=%d p2Disocc=%d near=%d f1Prom=%d\n",
+                         ok ? "ok  " : "FAIL", rhi::backendName(bk), int(p1OccOk), int(p2DisoccOk), int(nearOk),
+                         int(f1PromotedOk));
             return ok ? 0 : 1;
         }
     }

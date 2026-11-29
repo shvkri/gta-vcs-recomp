@@ -58,6 +58,12 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/gs_world_arena_ps_dual.h"
 #include "dxbc/gs_world_arena_ps_noz.h"
 #include "dxbc/gs_world_arena_ps_dual_noz.h"
+#include "dxbc/hiz_mip0_cs.h"
+#include "dxbc/hiz_mip0_msaa_cs.h"
+#include "dxbc/hiz_downsample_cs.h"
+#include "dxbc/gpu_cull_pass1_cs.h"
+#include "dxbc/gpu_cull_pass2_cs.h"
+#include "dxbc/gpu_update_vis_cs.h"
 #endif
 #if defined(VCS_HAVE_VULKAN)
 #include "spirv/gs_draw_vs.h"
@@ -114,6 +120,12 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gs_world_arena_ps_dual.h"
 #include "spirv/gs_world_arena_ps_noz.h"
 #include "spirv/gs_world_arena_ps_dual_noz.h"
+#include "spirv/hiz_mip0_cs.h"
+#include "spirv/hiz_mip0_msaa_cs.h"
+#include "spirv/hiz_downsample_cs.h"
+#include "spirv/gpu_cull_pass1_cs.h"
+#include "spirv/gpu_cull_pass2_cs.h"
+#include "spirv/gpu_update_vis_cs.h"
 #endif
 
 namespace render
@@ -165,6 +177,12 @@ namespace render
                 {{kGsWorldArenaPSDualNoZ, sizeof(kGsWorldArenaPSDualNoZ)},
                  {kGsWorldArenaPSDual, sizeof(kGsWorldArenaPSDual)}},
             },
+            {kHiZMip0CS, sizeof(kHiZMip0CS)},
+            {kHiZMip0MsaaCS, sizeof(kHiZMip0MsaaCS)},
+            {kHiZDownsampleCS, sizeof(kHiZDownsampleCS)},
+            {kGpuCullPass1CS, sizeof(kGpuCullPass1CS)},
+            {kGpuCullPass2CS, sizeof(kGpuCullPass2CS)},
+            {kGpuUpdateVisCS, sizeof(kGpuUpdateVisCS)},
         };
         if (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12) // (DXBC runs on D3D12 as it is)
             return dxbc;
@@ -215,6 +233,12 @@ namespace render
                 {{kGsWorldArenaPSDualNoZ_spv, sizeof(kGsWorldArenaPSDualNoZ_spv)},
                  {kGsWorldArenaPSDual_spv, sizeof(kGsWorldArenaPSDual_spv)}},
             },
+            {kHiZMip0CS_spv, sizeof(kHiZMip0CS_spv)},
+            {kHiZMip0MsaaCS_spv, sizeof(kHiZMip0MsaaCS_spv)},
+            {kHiZDownsampleCS_spv, sizeof(kHiZDownsampleCS_spv)},
+            {kGpuCullPass1CS_spv, sizeof(kGpuCullPass1CS_spv)},
+            {kGpuCullPass2CS_spv, sizeof(kGpuCullPass2CS_spv)},
+            {kGpuUpdateVisCS_spv, sizeof(kGpuUpdateVisCS_spv)},
         };
         if (backend == rhi::Backend::Vulkan)
             return spirv;

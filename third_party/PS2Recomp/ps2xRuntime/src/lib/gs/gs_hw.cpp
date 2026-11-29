@@ -2271,7 +2271,8 @@ namespace
             d.width = std::max(1u, px(static_cast<float>(w), s.x));
             d.height = std::max(1u, px(static_cast<float>(h), s.y));
             d.format = depth ? rhi::Format::D32F : rhi::Format::RGBA8;
-            d.usage = depth ? rhi::UsageDepth : (rhi::UsageRenderTarget | rhi::UsageSampled);
+            d.usage = depth ? (m_gpuWorldReady ? (rhi::UsageDepth | rhi::UsageSampled) : rhi::UsageDepth)
+                            : (rhi::UsageRenderTarget | rhi::UsageSampled);
             d.name = depth ? "gs depth" : "gs target";
             // [gta-recomp] a colour target of this size given back by a drop or a growth (spareTarget), cleared below like
             // a new one: VCS drops its effect buffers every frame (a CLUT uploaded into them), and each re-creation was a

@@ -1937,14 +1937,14 @@ namespace rhi
                             return;
                         }
                 }
-                auto roTexReadable = [](const DxTexture *t) {
-                    return t && t->samples == 1u && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
+                auto roTexReadable = [](const DxTexture *t, uint32_t mip) {
+                    return t && (t->samples == 1u || mip == ~0u) && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
                 };
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
                     DxTexture *roTex = m_computeRoTex[i].tex;
                     const uint32_t roMip = m_computeRoTex[i].mip;
-                    if (!roTexReadable(roTex) || (roMip != ~0u && roMip >= roTex->mips))
+                    if (!roTexReadable(roTex, roMip) || (roMip != ~0u && roMip >= roTex->mips))
                         continue;
                     for (uint32_t j = 0; j < kStorageSlots; ++j)
                     {
@@ -1987,7 +1987,7 @@ namespace rhi
                 };
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
-                    if (DxTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
+                    if (DxTexture *t = m_computeRoTex[i].tex; roTexReadable(t, m_computeRoTex[i].mip))
                     {
                         const uint32_t mip = m_computeRoTex[i].mip;
                         if (mip == ~0u)
@@ -2019,7 +2019,7 @@ namespace rhi
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
                     D3D12_CPU_DESCRIPTOR_HANDLE roTexSrc = m_nullSrv;
-                    if (DxTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
+                    if (DxTexture *t = m_computeRoTex[i].tex; roTexReadable(t, m_computeRoTex[i].mip))
                     {
                         const uint32_t mip = m_computeRoTex[i].mip;
                         if (mip == ~0u && t->srv.ptr)

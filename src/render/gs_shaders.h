@@ -33,6 +33,12 @@ namespace render
         rhi::ShaderCode gpuSelfTestPS;
         rhi::ShaderCode worldArenaVS;     // M2 WorldArena bindless vertex shader (shaders/gs_draw.hlsl)
         rhi::ShaderCode worldArenaPS[2][2]; // M2 WorldArena bindless PS: [dual][shaderDepth]
+        rhi::ShaderCode hizMip0CS;        // M3 Hi-Z depth -> mip0 compute (shaders/hiz_downsample.hlsl)
+        rhi::ShaderCode hizMip0MsaaCS;    // M3 MSAA depth -> min mip0 compute
+        rhi::ShaderCode hizDownsampleCS;  // M3 conservative Reversed-Z min4 mip reduction
+        rhi::ShaderCode gpuCullPass1CS;   // M3 Pass 1 frustum + temporal history cull (shaders/gpu_cull.hlsl)
+        rhi::ShaderCode gpuCullPass2CS;   // M3 Pass 2 disocclusion re-test vs fresh Hi-Z
+        rhi::ShaderCode gpuUpdateVisCS;   // M3 update persistent visibility history vs Frame N Hi-Z
     };
 
     // The backend's shaders (empty for the null backend, which never runs them).

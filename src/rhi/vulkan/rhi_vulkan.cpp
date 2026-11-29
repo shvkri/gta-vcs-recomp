@@ -1554,14 +1554,15 @@ namespace rhi
                 if (!m_computePipeline || !m_computePipeline->pipeline || !groupX || !groupY || !groupZ || !m_recording)
                     return;
 
-                auto roTexReadable = [](const VkTexture *t) {
-                    return t && t->samples == VK_SAMPLE_COUNT_1_BIT && ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
+                auto roTexReadable = [](const VkTexture *t, uint32_t mip) {
+                    return t && (t->samples == VK_SAMPLE_COUNT_1_BIT || mip == ~0u) &&
+                           ((t->desc().usage & (UsageSampled | UsageStorage)) || t->mips > 1u);
                 };
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
                     VkTexture *roTex = m_computeRoTex[i].tex;
                     const uint32_t roMip = m_computeRoTex[i].mip;
-                    if (!roTexReadable(roTex) || (roMip != ~0u && roMip >= roTex->mips))
+                    if (!roTexReadable(roTex, roMip) || (roMip != ~0u && roMip >= roTex->mips))
                         continue;
                     for (uint32_t j = 0; j < kStorageSlots; ++j)
                     {
@@ -1583,7 +1584,7 @@ namespace rhi
 
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
-                    if (VkTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
+                    if (VkTexture *t = m_computeRoTex[i].tex; roTexReadable(t, m_computeRoTex[i].mip))
                     {
                         const uint32_t mip = m_computeRoTex[i].mip;
                         if (mip == ~0u)
@@ -1638,7 +1639,7 @@ namespace rhi
                 for (uint32_t i = 0; i < kStorageSlots; ++i)
                 {
                     VkImageView roView = m_dummyTexture->sampledView;
-                    if (VkTexture *t = m_computeRoTex[i].tex; roTexReadable(t))
+                    if (VkTexture *t = m_computeRoTex[i].tex; roTexReadable(t, m_computeRoTex[i].mip))
                     {
                         const uint32_t mip = m_computeRoTex[i].mip;
                         if (mip == ~0u && t->sampledView)

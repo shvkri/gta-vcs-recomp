@@ -118,6 +118,12 @@ vcs_shader(shaders/droplets.hlsl ps_main ps_5_0 kDropletsPS droplets_ps.h)
 vcs_shader(shaders/gpu_selftest.hlsl cs_selftest cs_5_1 kGpuSelfTestCS gpu_selftest_cs.h)
 vcs_shader(shaders/gpu_selftest.hlsl vs_selftest vs_5_1 kGpuSelfTestVS gpu_selftest_vs.h)
 vcs_shader(shaders/gpu_selftest.hlsl ps_selftest ps_5_1 kGpuSelfTestPS gpu_selftest_ps.h)
+vcs_shader(shaders/hiz_downsample.hlsl cs_hiz_mip0 cs_5_1 kHiZMip0CS hiz_mip0_cs.h)
+vcs_shader(shaders/hiz_downsample.hlsl cs_hiz_mip0_msaa cs_5_1 kHiZMip0MsaaCS hiz_mip0_msaa_cs.h)
+vcs_shader(shaders/hiz_downsample.hlsl cs_hiz_downsample cs_5_1 kHiZDownsampleCS hiz_downsample_cs.h)
+vcs_shader(shaders/gpu_cull.hlsl cs_cull_pass1 cs_5_1 kGpuCullPass1CS gpu_cull_pass1_cs.h)
+vcs_shader(shaders/gpu_cull.hlsl cs_cull_pass2 cs_5_1 kGpuCullPass2CS gpu_cull_pass2_cs.h)
+vcs_shader(shaders/gpu_cull.hlsl cs_update_vis cs_5_1 kGpuUpdateVisCS gpu_update_vis_cs.h)
 
 add_library(vcs_render STATIC
     presenter.cpp
