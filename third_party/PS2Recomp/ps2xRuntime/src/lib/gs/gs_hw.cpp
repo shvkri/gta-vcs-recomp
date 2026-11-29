@@ -596,6 +596,10 @@ namespace
         uint8_t minAlpha = 0;
         bool stochastic = false; // [gta-recomp] preserved across deferredDecode / helper jobs
         bool checkStochastic = false; // [gta-recomp] run isStochasticSurface on helper thread
+        render::TextureHash128 hash{};
+        uint32_t contentFormat = uint32_t(rhi::Format::RGBA8);
+        uint32_t contentMips = 1u;
+        bool hasHash = false;
         std::unique_ptr<rhi::Texture> made;
         std::atomic<bool> done{false};
     };
@@ -1477,13 +1481,9 @@ namespace
             if (m_gpuWorldReady)
             {
                 for (auto &kv : m_textures)
-                {
-                    if (kv.second.bindlessSlot != 0u)
-                    {
-                        m_dev.unregisterBindlessTexture(kv.second.bindlessSlot);
-                        kv.second.bindlessSlot = 0u;
-                    }
-                }
+                    releaseTexEntry(kv.second);
+                m_textures.clear();
+                m_texDedup.clear();
                 for (uint32_t s = 0u; s < 10u; ++s)
                     m_dev.setBindlessSampler(s, nullptr);
             }
@@ -1510,6 +1510,12 @@ namespace
                 ++m_arenaFrame;
                 m_vbAlloc.reclaim(m_arenaFrame, 3u);
                 m_ibAlloc.reclaim(m_arenaFrame, 3u);
+                m_frameChunkBase = 0u;
+                m_arenaBatchPreparedUntil = 0u;
+                m_preparedArenaCmds.clear();
+                m_preparedArenaCmds.resize(f.nativeDraws.size());
+                m_preparedArenaSubs.clear();
+                trimBindlessPool();
             }
             static const bool uploadLog = std::getenv("PS2X_HW_UPLOAD_LOG") != nullptr;
             if (uploadLog)
@@ -1581,19 +1587,24 @@ namespace
                     d.name = t.replacement ? "replacement texture" : "gs texture"; // [gta-recomp]
                     d.mipLevels = m_anisotropy ? 0u : 1u; // [gta-recomp] anisotropic filtering samples a mip chain
                     const auto createStart = ps2x::hostNow(); // [gta-recomp] tex_create_us / tex_kb
-                    if (auto prev = m_textures.find(t.key); prev != m_textures.end() && prev->second.bindlessSlot != 0u)
+                    if (auto prev = m_textures.find(t.key); prev != m_textures.end())
                     {
-                        m_dev.unregisterBindlessTexture(prev->second.bindlessSlot);
-                        prev->second.bindlessSlot = 0u;
+                        m_texCache.erase(t.key);
+                        releaseTexEntry(prev->second);
                     }
                     uint8_t texMinA = 0;
                     bool texStoch = false;
+                    auto expectedMips = [](uint32_t w, uint32_t h, uint32_t reqMips) -> uint32_t {
+                        return reqMips ? reqMips : static_cast<uint32_t>(std::bit_width(std::max<uint32_t>(1u, std::max(w, h))));
+                    };
                     if (t.early) // [gta-recomp] made on a helper thread (makeTextureEarly / makeReplacementEarly / makeDecodeEarly)
                     {
                         t.early->done.wait(false);
                         texMinA = t.early->minAlpha;
                         texStoch = t.early->stochastic;
-                        m_textures[t.key] = {std::move(t.early->made), texStoch, texMinA};
+                        TexDedupKey dk{t.w, t.h, t.early->contentFormat, t.early->contentMips, t.early->hash.lo, t.early->hash.hi};
+                        if (!(t.early->hasHash && tryReuseDedupBacking(t.key, dk)))
+                            installNewTexBacking(t.key, std::move(t.early->made), texStoch, texMinA, t.early->hasHash, dk);
                     }
                     else if (t.replacement && t.replacement->dds()) // [gta-recomp] a pack DDS: its levels as stored (level 0
                     {                                          // alone without anisotropic filtering, which reads mips)
@@ -1603,35 +1614,56 @@ namespace
                         for (uint32_t i = 0; i < n; ++i)
                             levels[i] = r.levels.data() + r.levelOffsets[i];
                         d.format = r.format;
-                        auto created = m_dev.createTextureLevels(d, levels, n);
-                        if (!created)
-                            std::fprintf(stderr, "[textures] texture %ux%u (format %u) not made\n", t.w, t.h, unsigned(r.format));
                         texStoch = t.stochastic;
-                        m_textures[t.key] = {std::move(created), texStoch, 0};
+                        const bool hasHash = !r.levels.empty() && texDedupEnabled();
+                        const render::TextureHash128 h = hasHash ? render::textureHash128(r.levels.data(), r.levels.size()) : render::TextureHash128{};
+                        const TexDedupKey dk{t.w, t.h, uint32_t(r.format), n, h.lo, h.hi};
+                        if (!(hasHash && tryReuseDedupBacking(t.key, dk)))
+                        {
+                            auto created = m_dev.createTextureLevels(d, levels, n);
+                            if (!created)
+                                std::fprintf(stderr, "[textures] texture %ux%u (format %u) not made\n", t.w, t.h, unsigned(r.format));
+                            installNewTexBacking(t.key, std::move(created), texStoch, 0, hasHash, dk);
+                        }
                     }
                     else if (t.replacement) // [gta-recomp] a pack PNG (decoded on the loader thread); mips by the GPU (d.mipLevels)
                     {
                         texMinA = t.minAlpha;
                         texStoch = t.stochastic;
-                        m_textures[t.key] = {m_dev.createTexture(d, t.replacement->pixels.data(), t.w * 4u), texStoch, texMinA};
+                        const auto &px = t.replacement->pixels;
+                        const bool hasHash = !px.empty() && texDedupEnabled();
+                        const render::TextureHash128 h = hasHash ? render::textureHash128(px.data(), px.size() * 4u) : render::TextureHash128{};
+                        const TexDedupKey dk{t.w, t.h, uint32_t(rhi::Format::RGBA8), expectedMips(t.w, t.h, d.mipLevels), h.lo, h.hi};
+                        if (!(hasHash && tryReuseDedupBacking(t.key, dk)))
+                            installNewTexBacking(t.key, m_dev.createTexture(d, px.data(), t.w * 4u), texStoch, texMinA, hasHash, dk);
                     }
                     else if (!t.mips.empty()) // [gta-recomp] the chain built on the GS stage: one plain creation (buildMipChain)
                     {
                         const void *levels[16];
                         texMinA = t.minAlpha;
                         texStoch = t.stochastic;
-                        m_textures[t.key] = {m_dev.createTextureLevels(d, levels, mipLevels(t.pixels, t.mips, t.w, t.h, levels)),
-                                             texStoch, texMinA};
+                        const uint32_t n = mipLevels(t.pixels, t.mips, t.w, t.h, levels);
+                        const bool hasHash = !t.pixels.empty() && texDedupEnabled();
+                        const render::TextureHash128 h = hasHash ? render::textureHash128(t.pixels.data(), t.pixels.size() * 4u) : render::TextureHash128{};
+                        const TexDedupKey dk{t.w, t.h, uint32_t(rhi::Format::RGBA8), n, h.lo, h.hi};
+                        if (!(hasHash && tryReuseDedupBacking(t.key, dk)))
+                            installNewTexBacking(t.key, m_dev.createTextureLevels(d, levels, n), texStoch, texMinA, hasHash, dk);
                     }
                     else
                     {
                         texMinA = t.minAlpha;
                         texStoch = t.stochastic;
-                        m_textures[t.key] = {m_dev.createTexture(d, t.pixels.data(), t.w * 4u), texStoch, texMinA};
+                        const bool hasHash = !t.pixels.empty() && texDedupEnabled();
+                        const render::TextureHash128 h = hasHash ? render::textureHash128(t.pixels.data(), t.pixels.size() * 4u) : render::TextureHash128{};
+                        const TexDedupKey dk{t.w, t.h, uint32_t(rhi::Format::RGBA8), expectedMips(t.w, t.h, d.mipLevels), h.lo, h.hi};
+                        if (!(hasHash && tryReuseDedupBacking(t.key, dk)))
+                            installNewTexBacking(t.key, m_dev.createTexture(d, t.pixels.data(), t.w * 4u), texStoch, texMinA, hasHash, dk);
                     }
                     {
-                        const TexEntry &e = m_textures[t.key];
-                        m_texCache.put({t.key, e.tex.get(), e.minAlpha, e.stochastic, true, e.bindlessSlot});
+                        TexEntry &e = m_textures[t.key];
+                        TexBacking *b = e.backing.get();
+                        m_texCache.put({t.key, b ? b->tex.get() : nullptr, b ? b->minAlpha : uint8_t(0),
+                                        b ? b->stochastic : false, true, b ? b->bindlessSlot : 0u, b});
                     }
                     ps2perf::add(ps2perf::Counter::TexCreateUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                                     ps2x::hostNow() - createStart).count()));
@@ -1662,11 +1694,7 @@ namespace
                     auto it = m_textures.find(k);
                     if (it != m_textures.end())
                     {
-                        if (it->second.bindlessSlot != 0u)
-                        {
-                            m_dev.unregisterBindlessTexture(it->second.bindlessSlot);
-                            it->second.bindlessSlot = 0u;
-                        }
+                        releaseTexEntry(it->second);
                         m_textures.erase(it);
                     }
                     m_texCache.erase(k);
@@ -1767,11 +1795,18 @@ namespace
                     const MeshCreate &m = f.meshes[c.index];
                     if (m.bytes.empty()) // [gta-recomp] a merged native group's mesh that was cached (nativeMerge)
                         break;
-                    if (m_gpuWorldReady && m.kind == GSNativeDraw::VcsWorld && m.stride == 32u)
+                    bool arenaResident = false;
+                    if (m_gpuWorldReady && !arenaFallback() && m.kind == GSNativeDraw::VcsWorld && m.stride == 32u)
+                    {
                         ingestWorldMesh(m);
-                    auto buf = m_dev.createBuffer({m.bytes.size(), rhi::BufferUsage::Vertex, false, "gs native mesh"}, m.bytes.data());
-                    m_meshCache.put({m.key, buf.get(), m.minVertAlpha, true});
-                    m_meshes[m.key] = {std::move(buf), m.minVertAlpha};
+                        arenaResident = (m_arenaMeshes.find(m.key) != m_arenaMeshes.end());
+                    }
+                    if (!arenaResident)
+                    {
+                        auto buf = m_dev.createBuffer({m.bytes.size(), rhi::BufferUsage::Vertex, false, "gs native mesh"}, m.bytes.data());
+                        m_meshCache.put({m.key, buf.get(), m.minVertAlpha, true});
+                        m_meshes[m.key] = {std::move(buf), m.minVertAlpha};
+                    }
                     break;
                 }
                 case CmdType::MeshDelete:
@@ -1794,6 +1829,8 @@ namespace
                 case CmdType::NativeDraw:
                 {
                     const NativeDrawCmd &n = f.nativeDraws[c.index];
+                    if (m_gpuWorldReady && !arenaFallback() && ci >= m_arenaBatchPreparedUntil)
+                        prepareArenaBatch(f, ci);
                     if (logDraws)
                         std::fprintf(stderr,
                                      "[draw] native kind=%u n=%u mesh=%016llx fbp=%u zbp=%u tme=%u tex=%016llx %ux%u lin=%u wrap=%u,%u ate=%u atst=%u aref=%u afail=%u abe=%u blend=%u%u%u%u tcc=%u fge=%u zmsk=%u\n",
@@ -1810,15 +1847,39 @@ namespace
                                       n.s.abe ? " blend" : "", n.s.zte ? "" : " noz");
                         m_dev.pushMarker(name);
                     }
-                    if (n.instanceCount && m_instanceCb) // [gta-recomp] its instances' rows, for vs_lit_inst
+                    const PreparedArenaCmd *arenaCmd =
+                        (m_gpuWorldReady && !arenaFallback() && n.kind == GSNativeDraw::VcsWorld && !n.transient &&
+                         !n.s.texIsRt && c.index < m_preparedArenaCmds.size())
+                            ? &m_preparedArenaCmds[c.index]
+                            : nullptr;
+                    if (arenaCmd && arenaCmd->subCount > 0u)
                     {
-                        m_dev.updateBuffer(*m_instanceCb, f.nativeInstances.data() + n.instanceFirst,
-                                           size_t(n.instanceCount) * GSNativeDraw::kInstanceFloats * sizeof(float));
-                        m_dev.setConstants(2, *m_instanceCb);
+                        executeArenaNativeDraw(n.s, *arenaCmd);
                     }
-                    if (m_gpuWorldReady && n.kind == GSNativeDraw::VcsWorld && n.s.tme && !n.s.texIsRt)
-                        (void)resolveBindlessTexSlot(n.s.texKey);
-                    draw(n.s, 0, n.drawCount, &n);
+                    else if (arenaCmd && arenaCmd->skipDegenerate)
+                    {
+                        // All triangles in this VcsWorld strip slice collapsed into degenerates (0 indices).
+                    }
+                    else
+                    {
+                        if (m_gpuWorldReady && n.kind == GSNativeDraw::VcsWorld)
+                        {
+                            ++m_arenaFallbackDraws;
+                            const uint8_t reason =
+                                (arenaCmd && arenaCmd->fallbackReason < 7u) ? arenaCmd->fallbackReason
+                                : (c.index < m_preparedArenaCmds.size() && m_preparedArenaCmds[c.index].fallbackReason < 7u)
+                                    ? m_preparedArenaCmds[c.index].fallbackReason
+                                    : (n.transient ? uint8_t(1) : n.s.texIsRt ? uint8_t(2) : uint8_t(0));
+                            ++m_arenaFallbackByReason[reason];
+                        }
+                        if (n.instanceCount && m_instanceCb) // [gta-recomp] its instances' rows, for vs_lit_inst
+                        {
+                            m_dev.updateBuffer(*m_instanceCb, f.nativeInstances.data() + n.instanceFirst,
+                                               size_t(n.instanceCount) * GSNativeDraw::kInstanceFloats * sizeof(float));
+                            m_dev.setConstants(2, *m_instanceCb);
+                        }
+                        draw(n.s, 0, n.drawCount, &n);
+                    }
                     if (timed)
                     {
                         endPass();
@@ -1831,6 +1892,7 @@ namespace
             sources.endFrame();
             endPass();
             m_dev.popMarker();
+            logArenaStatsIfEnabled();
         }
 
         void composeDisplay(const Frame &f)
@@ -2416,14 +2478,14 @@ namespace
         }
 
         rhi::Pipeline &drawPipeline(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite, uint8_t mode,
-                                    uint8_t sample = 0)
+                                    uint8_t sample = 0, bool bindlessWorld = false)
         {
             const bool dual = b.enable && (b.src == rhi::BlendFactor::Src1Alpha || b.src == rhi::BlendFactor::InvSrc1Alpha ||
                                            b.dst == rhi::BlendFactor::Src1Alpha || b.dst == rhi::BlendFactor::InvSrc1Alpha);
             const uint32_t key = (b.enable ? 1u : 0u) | (static_cast<uint32_t>(b.src) << 1) | (static_cast<uint32_t>(b.dst) << 5) |
                                  (static_cast<uint32_t>(b.op) << 9) | (uint32_t(mask & 0xF) << 12) | ((depthTest ? 1u : 0u) << 16) |
                                  ((ztst & 3u) << 17) | ((zwrite ? 1u : 0u) << 19) | (uint32_t(mode & 7u) << 20) | ((dual ? 1u : 0u) << 23) |
-                                 (uint32_t(sample & 7u) << 24);
+                                 (uint32_t(sample & 7u) << 24) | ((bindlessWorld ? 1u : 0u) << 27);
             PipeSlot &ps = m_pipeCache[(key ^ (key >> 12)) & 255u];
             if (execCache() && ps.valid && ps.key == key)
                 return *ps.pipe;
@@ -2448,6 +2510,23 @@ namespace
                     d.stride = 48;
                     d.topology = rhi::Topology::TriangleStrip;
                     d.depthClip = false;
+                }
+                else if (bindlessWorld)
+                {
+                    // [gta-recomp] M2 GPU-driven WorldArena bindless pipeline (Set 1 textures/samplers + CHUNK_ID stream)
+                    d.vertex = sh.worldArenaVS;
+                    d.pixel = sh.worldArenaPS[dual ? 1 : 0][shaderDepth() ? 1 : 0];
+                    d.attributes = {
+                        {"POSITION", 0, rhi::VertexFormat::Float3, 0, 0, false},
+                        {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12, 0, false},
+                        {"COLOR", 0, rhi::VertexFormat::UInt1, 24, 0, false},
+                        {"CHUNK_ID", 0, rhi::VertexFormat::UInt1, 0, 1, true},
+                    };
+                    d.stride = 32;
+                    d.instanceStride = 4;
+                    d.topology = rhi::Topology::Triangles;
+                    d.depthClip = false;
+                    d.bindless = true;
                 }
                 else if (mode == 3)
                 {
@@ -3208,49 +3287,11 @@ namespace
                 last.valid = false;
         }
 
-        void draw(const HwState &s, uint32_t first, uint32_t count, const NativeDrawCmd *native, const LayerTarget *layer = nullptr,
-                  int minVertAlpha = -1)
+        void bindTargetForState(const HwState &s, const LayerTarget *layer, rhi::Texture *&colorTarget, rhi::Texture *&depthTarget,
+                                float &targetW, float &targetH, Scale &targetScale)
         {
-            rhi::Buffer *vertices = layer ? (layer->vertices ? layer->vertices : m_hudVb.get()) : m_vb.get();
-            uint32_t vertexOffset = 0;
-            int meshMinVertA = -1;
-            if (native && native->transient)
-            {
-                vertices = m_nativeVb.get();
-                vertexOffset = native->transientOffset;
-                if (vertices)
-                    updateConstants(*m_worldCb, native->constants, sizeof(native->constants), m_worldCbLast, 1);
-            }
-            else if (native)
-            {
-                if (const MeshSlot *ms = execCache() ? m_meshCache.find(native->meshKey) : nullptr)
-                {
-                    vertices = ms->buf;
-                    meshMinVertA = ms->minVertAlpha;
-                }
-                else
-                {
-                    auto mesh = m_meshes.find(native->meshKey);
-                    if (mesh != m_meshes.end())
-                    {
-                        vertices = mesh->second.buf.get();
-                        meshMinVertA = mesh->second.minVertAlpha;
-                    }
-                    else
-                        vertices = nullptr;
-                    m_meshCache.put({native->meshKey, vertices, static_cast<int16_t>(meshMinVertA), true});
-                }
-                if (vertices)
-                    updateConstants(*m_worldCb, native->constants, sizeof(native->constants), m_worldCbLast, 1);
-            }
-            if (!count || !vertices)
-                return;
-            // [gta-recomp] ZTST ALWAYS without Z writes needs no depth buffer (the effect buffers carry the frame's ZBP)
             const bool depthOn = s.zte != 0u && !(s.ztst == 1u && s.zmsk);
-            rhi::Texture *colorTarget = nullptr, *depthTarget = nullptr;
-            float targetW = 0.0f, targetH = 0.0f; // PS2 pixels
-            Scale targetScale;
-            const LayerTarget *target = layer && layer->color ? layer : nullptr; // a target other than the draw's own
+            const LayerTarget *target = layer && layer->color ? layer : nullptr;
             if (target)
             {
                 colorTarget = target->color;
@@ -3274,7 +3315,6 @@ namespace
                 Depth *depth = nullptr;
                 if (depthOn)
                 {
-                    // D3D binds a depth buffer only with a colour target of the same size: grow whichever is smaller
                     depth = &depthFor(s.zbp, rt.w, rt.h, rt.scale, rt.samples);
                     growRt(rt, depth->w, depth->h, rt.scale, rt.samples);
                 }
@@ -3291,83 +3331,150 @@ namespace
                 m_cachedRt = &rt;
                 m_cachedDepth = depth;
             }
+        }
 
-            // texture: decoded VRAM, another render target, or this target itself (sampled from a copy)
+        void applyDrawScissor(const HwState &s, rhi::Texture *colorTarget, const Scale &targetScale, const LayerTarget *target)
+        {
+            const float o = pixelCentreOffset();
+            const float sx = target ? target->scaleX : targetScale.x, sy = target ? target->scaleY : targetScale.y;
+            const float ox = target ? static_cast<float>(target->originX) : 0.0f, oy = target ? static_cast<float>(target->originY) : 0.0f;
+            const float scw = target ? target->scissorScaleX : 1.0f;
+            const int tw = static_cast<int>(colorTarget->desc().width), th = static_cast<int>(colorTarget->desc().height);
+            auto edge = [&](float e, float scale, float origin, int size) {
+                return std::clamp(static_cast<int>(std::ceil((e + o - origin) * scale - 0.5f)), 0, size);
+            };
+            const float pv = target ? target->squeezePivot : 0.0f, sq = target ? target->squeeze : 1.0f;
+            auto edgeX = [&](float e) { return sq == 1.0f ? e : pv + (e + o - pv) * sq - o; };
+            const int x0 = edge(edgeX(s.scx0 * scw - o), sx, ox, tw), x1 = std::max(x0, edge(edgeX((s.scx1 + 1.0f) * scw - o), sx, ox, tw));
+            const int y0 = edge(s.scy0 - o, sy, oy, th), y1 = std::max(y0, edge(s.scy1 + 1.0f - o, sy, oy, th));
+            m_dev.setScissor(x0, y0, x1 - x0, y1 - y0);
+        }
+
+        struct TexDedupKey
+        {
+            uint32_t w = 0, h = 0, format = 0, mipLevels = 0;
+            uint64_t hashLo = 0, hashHi = 0;
+            bool operator==(const TexDedupKey &) const = default;
+        };
+        struct TexDedupHash
+        {
+            size_t operator()(const TexDedupKey &k) const
+            {
+                size_t h = size_t(k.hashLo ^ (k.hashHi * 0x9E3779B97F4A7C15ull));
+                h ^= (size_t(k.w) << 16) ^ size_t(k.h) ^ (size_t(k.format) << 40) ^ (size_t(k.mipLevels) << 48);
+                return h;
+            }
+        };
+        struct TexBacking
+        {
+            std::unique_ptr<rhi::Texture> tex;
+            bool stochastic = false;
+            uint8_t minAlpha = 0;
+            uint32_t bindlessSlot = 0;
+            uint64_t lastBindlessFrame = 0;
+            bool hasDedupKey = false;
+            TexDedupKey dedupKey{};
+        };
+        struct TexEntry
+        {
+            std::shared_ptr<TexBacking> backing;
+        };
+        struct ArenaMesh
+        {
+            uint32_t vbOffset = 0;
+            uint32_t vbCount = 0;
+            uint32_t ibOffset = 0;
+            uint32_t ibCount = 0;
+            float aabbMin[3]{};
+            float aabbMax[3]{};
+            float boundingSphere[4]{};
+            int16_t minVertAlpha = -1;
+            uint64_t lastUsedFrame = 0;
+            std::vector<uint32_t> prefixCounts;
+        };
+        struct ArenaSubDraw
+        {
+            uint32_t chunkId = 0;
+            GsBlend blend{};
+            uint8_t mask = 0;
+            bool depthOn = false;
+            uint32_t ztst = 0;
+            bool zwrite = false;
+        };
+        struct PreparedArenaCmd
+        {
+            uint32_t firstSub = 0, subCount = 0;
+            uint32_t indexCount = 0, firstIndex = 0;
+            int32_t baseVertex = 0;
+            bool skipDegenerate = false;
+            uint8_t fallbackReason = 0; // 1=transient, 2=rt, 3=noMesh, 4=noIdx, 5=noBindless, 6=capFail
+        };
+
+        static bool arenaFallback()
+        {
+            static const bool off = std::getenv("PS2X_HW_ARENA_FALLBACK") && *std::getenv("PS2X_HW_ARENA_FALLBACK") == '1';
+            return off;
+        }
+        static bool texDedupEnabled()
+        {
+            static const bool on = !(std::getenv("PS2X_HW_TEX_DEDUP") && *std::getenv("PS2X_HW_TEX_DEDUP") == '0');
+            return on;
+        }
+        static uint32_t arenaIndexCountForDraw(const ArenaMesh &am, uint32_t drawCount)
+        {
+            if (drawCount == 0u || am.ibCount == 0u)
+                return 0u;
+            if (drawCount == am.vbCount)
+                return am.ibCount;
+            if (drawCount < am.prefixCounts.size())
+                return am.prefixCounts[drawCount];
+            return 0u;
+        }
+
+        struct ResolvedNonRtTex
+        {
             rhi::Texture *tex = nullptr;
-            uint8_t texMinAlpha = 0;
-            bool texStochastic = false;
-            Scale rtScale; // the render target read: its pixels per PS2 pixel
-            const bool plainTexture = layer && layer->texture; // a native buffer, read like decoded VRAM
-            if (s.tme && plainTexture)
-                tex = layer->texture;
-            else if (s.tme)
-            {
-                if (s.texIsRt)
-                {
-                    auto it = m_rts.find(s.rtFbp);
-                    if (it != m_rts.end())
-                    {
-                        rtScale = it->second.scale;
-                        if (layer && layer->rtTexture)
-                            tex = layer->rtTexture; // [gta-recomp] an older copy of that target (blurHistoryPick)
-                        else
-                        {
-                            tex = &readable(it->second); // multisampled: a resolved copy, not the bound target
-                            if (s.rtFbp == s.fbp && it->second.samples <= 1u)
-                                tex = feedbackCopy(*tex);
-                        }
-                    }
-                }
-                else
-                {
-                    if (const TexSlot *ts = execCache() ? m_texCache.find(s.texKey) : nullptr)
-                    {
-                        tex = ts->tex;
-                        texMinAlpha = ts->minAlpha;
-                        texStochastic = ts->stochastic;
-                    }
-                    else
-                    {
-                        uint32_t texBindlessSlot = 0;
-                        auto it = m_textures.find(s.texKey);
-                        if (it != m_textures.end())
-                        {
-                            tex = it->second.tex.get();
-                            texMinAlpha = it->second.minAlpha;
-                            texStochastic = it->second.stochastic;
-                            texBindlessSlot = it->second.bindlessSlot;
-                        }
-                        m_texCache.put({s.texKey, tex, texMinAlpha, texStochastic, true, texBindlessSlot});
-                    }
-                }
-            }
+            uint8_t minAlpha = 0;
+            bool stochastic = false;
+            uint32_t bindlessSlot = 0;
+        };
 
-            bindPass(colorTarget, depthTarget);
+        ResolvedNonRtTex resolveNonRtTex(uint64_t texKey, bool needBindless)
+        {
+            ResolvedNonRtTex res;
+            if (TexSlot *ts = execCache() ? m_texCache.find(texKey) : nullptr)
             {
-                // [gta-recomp] the scissor passes GS pixels scx0..scx1, sampled at their integer positions: moved by the
-                // pixel-centre offset like the geometry, a target pixel passes when its centre does. Above 640x448 a GS
-                // pixel X stands for the target pixels whose centres are nearest to X - [X - 0.5, X + 0.5) once the
-                // geometry is offset - so the edges are scx0 - o and scx1 + 1 - o: at 1x the same pixels as before;
-                // scx0 + 0 / scx1 + 1 (until 2026-11-06) cut half a GS pixel off the left / top and passed half of one
-                // more on the right / bottom: the first glyph of a menu label scissored to its own text ("stats")
-                // lost its left edge
-                const float o = pixelCentreOffset();
-                const float sx = target ? target->scaleX : targetScale.x, sy = target ? target->scaleY : targetScale.y;
-                const float ox = target ? static_cast<float>(target->originX) : 0.0f, oy = target ? static_cast<float>(target->originY) : 0.0f;
-                const float scw = target ? target->scissorScaleX : 1.0f;
-                const int tw = static_cast<int>(colorTarget->desc().width), th = static_cast<int>(colorTarget->desc().height);
-                auto edge = [&](float e, float scale, float origin, int size) {
-                    return std::clamp(static_cast<int>(std::ceil((e + o - origin) * scale - 0.5f)), 0, size);
-                };
-                // a squeezed HUD layer draw: its scissor edges go where its vertices went (appendHudDraw), unrounded
-                const float pv = target ? target->squeezePivot : 0.0f, sq = target ? target->squeeze : 1.0f;
-                auto edgeX = [&](float e) { return sq == 1.0f ? e : pv + (e + o - pv) * sq - o; };
-                const int x0 = edge(edgeX(s.scx0 * scw - o), sx, ox, tw), x1 = std::max(x0, edge(edgeX((s.scx1 + 1.0f) * scw - o), sx, ox, tw));
-                const int y0 = edge(s.scy0 - o, sy, oy, th), y1 = std::max(y0, edge(s.scy1 + 1.0f - o, sy, oy, th));
-                m_dev.setScissor(x0, y0, x1 - x0, y1 - y0);
+                if (ts->backing)
+                    ts->backing->lastBindlessFrame = m_arenaFrame;
+                if (needBindless && ts->tex && ts->bindlessSlot == 0u && ts->backing)
+                    ts->bindlessSlot = ensureBindlessSlot(*ts->backing);
+                res.tex = ts->tex;
+                res.minAlpha = ts->minAlpha;
+                res.stochastic = ts->stochastic;
+                res.bindlessSlot = ts->bindlessSlot;
+                return res;
             }
+            TexBacking *backing = nullptr;
+            if (auto it = m_textures.find(texKey); it != m_textures.end() && it->second.backing)
+            {
+                backing = it->second.backing.get();
+                backing->lastBindlessFrame = m_arenaFrame;
+                if (needBindless && backing->tex && backing->bindlessSlot == 0u)
+                    (void)ensureBindlessSlot(*backing);
+                res.tex = backing->tex.get();
+                res.minAlpha = backing->minAlpha;
+                res.stochastic = backing->stochastic;
+                res.bindlessSlot = backing->bindlessSlot;
+            }
+            m_texCache.put({texKey, res.tex, res.minAlpha, res.stochastic, true, res.bindlessSlot, backing});
+            return res;
+        }
 
-            DrawConstants c{};
+        uint32_t resolveSamplersAndFillConstants(const HwState &s, rhi::Texture *tex, bool texStochastic, const Scale &rtScale,
+                                                 const Scale &targetScale, bool plainTexture, const LayerTarget *target,
+                                                 float targetW, float targetH, DrawConstants &c, rhi::Sampler *&hwSampler)
+        {
+            c = {};
             c.targetRtFix[0] = targetW;
             c.targetRtFix[1] = targetH;
             c.targetRtFix[2] = rtScale.x;
@@ -3377,24 +3484,22 @@ namespace
             c.tmeTfxTccFst[2] = s.tcc;
             c.tmeTfxTccFst[3] = s.fst;
             c.linearIipFgeAte[0] = s.linear;
-            // [gta-recomp] Replacement dimensions are independent of GS dimensions (including non-integer scales).
             const bool replacement = !s.texIsRt && !plainTexture && tex &&
                 (s.texKey & 0xFFFFFFFF00000000ull) == render::TextureReplacements::key(0);
-            // [gta-recomp] anisotropic filtering (GSHwOptions::anisotropy): a bilinear-filtered game texture with plain
-            // repeat / clamp wrapping is sampled by the hardware - trilinear over a mip chain, anisotropic - instead of
-            // the GS's own bilinear; region wraps, render targets and nearest filtering keep the exact GS path
-            rhi::Sampler *hwSampler = nullptr;
+            hwSampler = nullptr;
+            uint32_t samplerSlot = 0u;
             if (m_anisotropy && s.tme && s.linear && !s.texIsRt && !plainTexture && tex && s.wms <= 1u && s.wmt <= 1u &&
                 tex->desc().mipLevels != 1u)
             {
-                hwSampler = m_anisoSampler[s.wms == 0u ? 1 : 0][s.wmt == 0u ? 1 : 0].get();
+                const uint32_t u = s.wms == 0u ? 1u : 0u;
+                const uint32_t v = s.wmt == 0u ? 1u : 0u;
+                hwSampler = m_anisoSampler[u][v].get();
                 if (hwSampler)
+                {
                     c.linearIipFgeAte[0] = 2;
+                    samplerSlot = 6u + (u ? 2u : 0u) + (v ? 1u : 0u);
+                }
             }
-            // [gta-recomp] the same bilinear-filtered textures (power-of-two, no mip chain) on the exact path: the 2x2 texels by
-            // Gather through a nearest sampler with their wrapping instead of four loads with the wrap worked out per tap -
-            // the same values, a fraction of the shader (gs_draw.hlsl mode 3). PS2X_HW_GATHER=0: the four loads; =verify: both,
-            // a pixel whose texels differ drawn magenta (mode 4)
             static const int gather = [] {
                 const char *e = std::getenv("PS2X_HW_GATHER");
                 return (e && e[0] == '0') ? 0 : (e && e[0] == 'v') ? 4 : 3;
@@ -3403,14 +3508,15 @@ namespace
                 tex->desc().mipLevels == 1u && tex->desc().width == s.tw && tex->desc().height == s.th && s.tw &&
                 !(s.tw & (s.tw - 1u)) && s.th && !(s.th & (s.th - 1u)))
             {
-                hwSampler = m_gatherSampler[s.wms == 0u ? 1 : 0][s.wmt == 0u ? 1 : 0].get();
+                const uint32_t u = s.wms == 0u ? 1u : 0u;
+                const uint32_t v = s.wmt == 0u ? 1u : 0u;
+                hwSampler = m_gatherSampler[u][v].get();
                 if (hwSampler)
+                {
                     c.linearIipFgeAte[0] = gather;
+                    samplerSlot = (u == 0u && v == 0u) ? 0u : (u == 0u && v == 1u) ? 3u : (u == 1u && v == 0u) ? 4u : 5u;
+                }
             }
-            // [gta-recomp] Procedural stochastic texturing (Deliot & Heitz / SkyGfx): stationary repeating world terrain
-            // draws (`s.mode == 3`, `VcsWorld`, REPEAT U/V, >= 32x32, opaque, ALWAYS/GEQUAL/GREATER alpha test) use `SAMPLE_MODE 7`.
-            // Note: RenderWare PS2 leaves `ate=1 atst=5 (GEQUAL) aref=8` active globally on world draws; `isStochasticSurface`
-            // already requires min alpha >= 110 so only solid repeating surfaces qualify.
             static const bool stochasticEnvOff = [] {
                 const char *e = std::getenv("PS2X_HW_STOCHASTIC");
                 const char *v = std::getenv("VCS_STOCHASTIC");
@@ -3436,17 +3542,17 @@ namespace
                 s.wms == 0u && s.wmt == 0u && s.tw >= 32u && s.th >= 32u &&
                 (!s.ate || s.atst <= 1u || s.atst == 5u || s.atst == 6u) && texStochastic)
             {
-                rhi::Sampler *stSampler = (m_anisoSampler[1][1] && tex->desc().mipLevels != 1u)
-                                              ? m_anisoSampler[1][1].get()
-                                              : m_linearRepeat.get();
+                const bool useAniso = m_anisoSampler[1][1] && tex->desc().mipLevels != 1u;
+                rhi::Sampler *stSampler = useAniso ? m_anisoSampler[1][1].get() : m_linearRepeat.get();
                 if (stSampler)
                 {
                     hwSampler = stSampler;
                     c.linearIipFgeAte[0] = 5;
+                    samplerSlot = useAniso ? 9u : 2u;
                     g_stochasticDraws.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            static const bool afLog = std::getenv("PS2X_HW_ANISO_LOG") != nullptr; // which textured draws take it
+            static const bool afLog = std::getenv("PS2X_HW_ANISO_LOG") != nullptr;
             if (afLog && s.tme && !s.texIsRt)
             {
                 static uint64_t n[5] = {}, total = 0;
@@ -3462,10 +3568,7 @@ namespace
             c.atstArefAfailRt[0] = s.atst;
             c.atstArefAfailRt[1] = s.aref;
             c.atstArefAfailRt[2] = 0;
-            c.atstArefAfailRt[3] = (s.texIsRt && !plainTexture) ? (s.rtFull == 1u ? 2 : 1) : 0; // [gta-recomp] 2: read 1:1 at full resolution
-            // [gta-recomp] 3: a filtered copy (markFiltered, gsHwSetTargetFilter) - when the target's mode asks for it now:
-            // always, or with the source above 1x - by its height: 1x at 16:9 is 853x448, x 1.33 for the wider view at the
-            // PS2's own pixel density. Off, the GS's read as before
+            c.atstArefAfailRt[3] = (s.texIsRt && !plainTexture) ? (s.rtFull == 1u ? 2 : 1) : 0;
             if (s.texIsRt && !plainTexture && s.rtFull == 2u && tex)
             {
                 const int mode = targetFilter(s.fbp, s.fbw);
@@ -3498,7 +3601,7 @@ namespace
             c.rtOrigin[1] = s.rtOy;
             c.rtOrigin[2] = pixelCentreOffset();
             c.rtOrigin[3] = rtScale.y;
-            if (replacement && !hwSampler) // [gta-recomp] full-resolution fetches with GS wrap/region rules
+            if (replacement && !hwSampler)
             {
                 c.atstArefAfailRt[3] = 2;
                 c.targetRtFix[2] = float(tex->desc().width) / std::max<uint32_t>(s.tw, 1u);
@@ -3508,8 +3611,15 @@ namespace
             c.fogColor[0] = s.fogR;
             c.fogColor[1] = s.fogG;
             c.fogColor[2] = s.fogB;
+            (void)target;
+            return samplerSlot;
+        }
 
-            GsBlend b;
+        void resolveAlphaAndBlend(const HwState &s, rhi::Texture *tex, uint8_t texMinAlpha, bool plainTexture,
+                                  const LayerTarget *layer, const LayerTarget *target, const NativeDrawCmd *native,
+                                  int meshMinVertA, int minVertAlpha, bool depthOn, DrawConstants &c, GsBlend &b,
+                                  uint8_t &mask, bool &zwrite, bool &ate, uint8_t &afail)
+        {
             if (!gsBlend(s, b))
             {
                 b.enable = false;
@@ -3519,31 +3629,14 @@ namespace
             c.blendCPremul[0] = s.bc;
             c.blendCPremul[1] = b.premul;
 
-            // frame write mask (whole channels only)
-            const uint8_t mr = (s.fbmsk & 0xFFu) != 0xFFu, mg = (s.fbmsk & 0xFF00u) != 0xFF00u, mb = (s.fbmsk & 0xFF0000u) != 0xFF0000u,
-                          ma = (s.fbmsk & 0xFF000000u) != 0xFF000000u;
-            uint8_t mask = static_cast<uint8_t>(mr | (mg << 1) | (mb << 2) | (ma << 3));
+            const uint8_t mr = (s.fbmsk & 0xFFu) != 0xFFu, mg = (s.fbmsk & 0xFF00u) != 0xFF00u,
+                          mb = (s.fbmsk & 0xFF0000u) != 0xFF0000u, ma = (s.fbmsk & 0xFF000000u) != 0xFF000000u;
+            mask = static_cast<uint8_t>(mr | (mg << 1) | (mb << 2) | (ma << 3));
             if (layer && layer->opaque)
-                mask &= 7u; // the shown picture stays opaque (the GS writes the source alpha, the window would show it)
-            bool zwrite = depthOn && !s.zmsk;
-
-            // pass 1: pixels passing the alpha test (or all of them)
-            auto submit = [&](rhi::Pipeline &pipeline)
-            {
-                m_dev.setPipeline(pipeline);
-                m_dev.setVertexBuffer(*vertices, vertexOffset);
-                updateConstants(*m_drawCb, &c, sizeof(c), m_drawCbLast, 0);
-                m_dev.setConstants(0, *m_drawCb);
-                if (native)
-                    m_dev.setConstants(1, *m_worldCb);
-                m_dev.setTexture(0, tex, hwSampler);
-                if (native && native->instanceCount) // [gta-recomp] one draw for all its instances (vs_lit_inst)
-                    m_dev.drawInstanced(count, native->instanceCount, first);
-                else
-                    m_dev.draw(count, first);
-            };
-            bool ate = s.ate != 0u;
-            uint8_t afail = s.afail;
+                mask &= 7u;
+            zwrite = depthOn && !s.zmsk;
+            ate = s.ate != 0u;
+            afail = s.afail;
             if (atePrune() && ate && (s.atst == 5u || s.atst == 6u) && (!s.tme || (tex && !s.texIsRt && !plainTexture)))
             {
                 const int texMinA = s.tme ? static_cast<int>(texMinAlpha) : 255;
@@ -3590,15 +3683,328 @@ namespace
                 afail == 0u && s.aref < 112u && zwrite && s.abe && s.ba == 0u && s.bb == 1u && s.bd == 1u && s.tme &&
                 s.tcc == 1u && tex && !s.texIsRt && !plainTexture && texMinAlpha < 96u)
             {
-                // [gta-recomp] Foliage/cutout draws left at PS2 default aref=8 zwrite=ON write depth at near-transparent
-                // edge texels (a=8..111), blocking overlapping leaves behind them and trapping sky-colored halos at HD
-                // resolutions. Split into opaque-core Z-write (a >= 112) + Z-write-off fringe blend (origAref <= a < 112).
                 const float minA = static_cast<float>(s.aref) + (s.atst == 6u ? 1.0f : 0.0f);
                 c.atstArefAfailRt[0] = 5;
                 c.atstArefAfailRt[1] = 112;
                 c.filterDest[2] = minA;
                 afail = 1u;
             }
+        }
+
+        static void fillWorldConstants(const NativeDrawCmd &n, const DrawConstants &c, render::GpuWorldConstants &wc)
+        {
+            std::memcpy(wc.nat, n.constants, sizeof(wc.nat));
+            std::memcpy(wc.nat31, n.constants + 124, sizeof(wc.nat31));
+            std::memcpy(wc.tmeTfxTccFst, c.tmeTfxTccFst, sizeof(wc.tmeTfxTccFst));
+            std::memcpy(wc.linearIipFgeAte, c.linearIipFgeAte, sizeof(wc.linearIipFgeAte));
+            std::memcpy(wc.atstArefAfailRt, c.atstArefAfailRt, sizeof(wc.atstArefAfailRt));
+            std::memcpy(wc.texSizeWrap, c.texSizeWrap, sizeof(wc.texSizeWrap));
+            std::memcpy(wc.region, c.region, sizeof(wc.region));
+            std::memcpy(wc.blendCPremul, c.blendCPremul, sizeof(wc.blendCPremul));
+            wc.texScaleFilter[0] = c.targetRtFix[2];
+            wc.texScaleFilter[1] = c.rtOrigin[3];
+            wc.texScaleFilter[2] = c.filterDest[2];
+            wc.texScaleFilter[3] = c.targetRtFix[3];
+            std::memcpy(wc.fogColor, c.fogColor, sizeof(wc.fogColor));
+        }
+
+        void prepareArenaBatch(const Frame &f, size_t startCi)
+        {
+            size_t endCi = startCi;
+            while (endCi < f.cmds.size())
+            {
+                const CmdType t = f.cmds[endCi].type;
+                if (t == CmdType::TexCreate || t == CmdType::TexDelete || t == CmdType::MeshCreate || t == CmdType::MeshDelete)
+                    break;
+                ++endCi;
+            }
+            m_batchMetaTmp.clear();
+            m_batchConstTmp.clear();
+            for (size_t k = startCi; k < endCi; ++k)
+            {
+                if (f.cmds[k].type != CmdType::NativeDraw)
+                    continue;
+                const uint32_t drawIdx = f.cmds[k].index;
+                const NativeDrawCmd &n = f.nativeDraws[drawIdx];
+                PreparedArenaCmd &pc = m_preparedArenaCmds[drawIdx];
+                pc = {};
+                if (n.kind != GSNativeDraw::VcsWorld || !n.drawCount)
+                    continue;
+                if (n.transient)
+                {
+                    pc.fallbackReason = 1u;
+                    continue;
+                }
+                if (n.s.texIsRt)
+                {
+                    pc.fallbackReason = 2u;
+                    continue;
+                }
+                auto amIt = m_arenaMeshes.find(n.meshKey);
+                if (amIt == m_arenaMeshes.end())
+                {
+                    pc.fallbackReason = 3u;
+                    continue;
+                }
+                ArenaMesh &am = amIt->second;
+                am.lastUsedFrame = m_arenaFrame;
+                const uint32_t idxCount = arenaIndexCountForDraw(am, n.drawCount);
+                if (idxCount == 0u)
+                {
+                    if (am.ibCount == 0u || (!am.prefixCounts.empty() && n.drawCount < am.prefixCounts.size()))
+                        pc.skipDegenerate = true;
+                    else
+                        pc.fallbackReason = 4u;
+                    continue;
+                }
+                ResolvedNonRtTex texInfo;
+                if (n.s.tme)
+                {
+                    texInfo = resolveNonRtTex(n.s.texKey, true);
+                    if (texInfo.tex && texInfo.bindlessSlot == 0u)
+                    {
+                        pc.fallbackReason = 5u; // Set 1 bindless heap full -> safe legacy draw fallback
+                        continue;
+                    }
+                }
+                const bool depthOn = n.s.zte != 0u && !(n.s.ztst == 1u && n.s.zmsk);
+                DrawConstants c{};
+                rhi::Sampler *hwSampler = nullptr;
+                const uint32_t samplerSlot = resolveSamplersAndFillConstants(n.s, texInfo.tex, texInfo.stochastic, Scale{}, Scale{},
+                                                                               false, nullptr, 0.0f, 0.0f, c, hwSampler);
+                GsBlend b{};
+                uint8_t mask = 0u, afail = 0u;
+                bool zwrite = false, ate = false;
+                resolveAlphaAndBlend(n.s, texInfo.tex, texInfo.minAlpha, false, nullptr, nullptr, &n, am.minVertAlpha, -1,
+                                     depthOn, c, b, mask, zwrite, ate, afail);
+
+                render::GpuChunkMeta cm{};
+                std::memcpy(cm.boundingSphere, am.boundingSphere, sizeof(cm.boundingSphere));
+                std::memcpy(cm.aabbMin, am.aabbMin, sizeof(cm.aabbMin));
+                std::memcpy(cm.aabbMax, am.aabbMax, sizeof(cm.aabbMax));
+                cm.texSlot = texInfo.bindlessSlot;
+                cm.samplerSlot = samplerSlot;
+                cm.firstIndex = am.ibOffset;
+                cm.indexCount = idxCount;
+                cm.baseVertex = static_cast<int32_t>(am.vbOffset);
+                cm.flags = (n.s.tme ? 1u : 0u) | (b.enable ? 0u : 2u) | ((ate && n.s.atst != 1u) ? 4u : 0u);
+
+                pc.firstIndex = am.ibOffset;
+                pc.indexCount = idxCount;
+                pc.baseVertex = static_cast<int32_t>(am.vbOffset);
+                pc.firstSub = static_cast<uint32_t>(m_preparedArenaSubs.size());
+
+                auto appendSub = [&](const DrawConstants &subC, const GsBlend &subB, uint8_t subMask, bool subZWrite) {
+                    const uint32_t chunkId = m_frameChunkBase + static_cast<uint32_t>(m_batchMetaTmp.size());
+                    render::GpuWorldConstants wc{};
+                    fillWorldConstants(n, subC, wc);
+                    m_batchMetaTmp.push_back(cm);
+                    m_batchConstTmp.push_back(wc);
+                    m_preparedArenaSubs.push_back({chunkId, subB, subMask, depthOn, n.s.ztst, subZWrite});
+                    ++pc.subCount;
+                };
+
+                if (ate && n.s.atst != 1u && afail != 0u)
+                {
+                    appendSub(c, b, mask, zwrite);
+                    c.atstArefAfailRt[2] = 1;
+                    uint8_t failMask = mask;
+                    bool failZWrite = zwrite;
+                    if (afail == 1u) failZWrite = false;
+                    else if (afail == 2u) failMask = 0u;
+                    else { failMask = static_cast<uint8_t>(mask & 7u); failZWrite = false; }
+                    appendSub(c, b, failMask, failZWrite);
+                }
+                else
+                {
+                    if (!(ate && n.s.atst != 1u))
+                        c.linearIipFgeAte[3] = 0;
+                    appendSub(c, b, mask, zwrite);
+                }
+            }
+            if (!m_batchMetaTmp.empty())
+            {
+                const uint32_t totalNeeded = m_frameChunkBase + static_cast<uint32_t>(m_batchMetaTmp.size());
+                endPass();
+                if (ensureChunkCapacity(totalNeeded))
+                {
+                    m_dev.updateBufferRegion(*m_chunkMetaBuf, size_t(m_frameChunkBase) * sizeof(render::GpuChunkMeta),
+                                             m_batchMetaTmp.data(), m_batchMetaTmp.size() * sizeof(render::GpuChunkMeta));
+                    m_dev.updateBufferRegion(*m_chunkConstBuf, size_t(m_frameChunkBase) * sizeof(render::GpuWorldConstants),
+                                             m_batchConstTmp.data(), m_batchConstTmp.size() * sizeof(render::GpuWorldConstants));
+                    m_frameChunkBase = totalNeeded;
+                }
+                else
+                {
+                    for (size_t k = startCi; k < endCi; ++k)
+                        if (f.cmds[k].type == CmdType::NativeDraw)
+                        {
+                            m_preparedArenaCmds[f.cmds[k].index] = {};
+                            m_preparedArenaCmds[f.cmds[k].index].fallbackReason = 6u;
+                        }
+                }
+            }
+            m_arenaBatchPreparedUntil = endCi;
+        }
+
+        void executeArenaNativeDraw(const HwState &s, const PreparedArenaCmd &cmd)
+        {
+            rhi::Texture *colorTarget = nullptr, *depthTarget = nullptr;
+            float targetW = 0.0f, targetH = 0.0f;
+            Scale targetScale;
+            bindTargetForState(s, nullptr, colorTarget, depthTarget, targetW, targetH, targetScale);
+            bindPass(colorTarget, depthTarget);
+            applyDrawScissor(s, colorTarget, targetScale, nullptr);
+
+            const auto *lastDc = reinterpret_cast<const DrawConstants *>(m_drawCbLast.data);
+            const float pco = pixelCentreOffset();
+            if (!m_drawCbLast.valid || m_drawCbLast.size != sizeof(DrawConstants) ||
+                lastDc->targetRtFix[0] != targetW || lastDc->targetRtFix[1] != targetH || lastDc->rtOrigin[2] != pco)
+            {
+                DrawConstants dc{};
+                dc.targetRtFix[0] = targetW;
+                dc.targetRtFix[1] = targetH;
+                dc.rtOrigin[2] = pco;
+                updateConstants(*m_drawCb, &dc, sizeof(dc), m_drawCbLast, 0);
+            }
+
+            const uint64_t chunkMetaBytes = uint64_t(m_chunkCap) * sizeof(render::GpuChunkMeta);
+            const uint64_t chunkConstBytes = uint64_t(m_chunkCap) * sizeof(render::GpuWorldConstants);
+            for (uint32_t si = 0u; si < cmd.subCount; ++si)
+            {
+                const ArenaSubDraw &sub = m_preparedArenaSubs[cmd.firstSub + si];
+                m_dev.setPipeline(drawPipeline(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, 0, true));
+                m_dev.setConstants(0, *m_drawCb);
+                m_dev.setGraphicsStorageBuffer(0, m_chunkMetaBuf.get(), 0u, chunkMetaBytes);
+                m_dev.setGraphicsStorageBuffer(1, m_chunkConstBuf.get(), 0u, chunkConstBytes);
+                m_dev.setVertexBufferSlot(0, m_worldVb.get(), 0u, 32u);
+                m_dev.setVertexBufferSlot(1, m_chunkIdVb.get(), 0u, 4u);
+                m_dev.setIndexBuffer(*m_worldIb, true);
+                m_dev.drawIndexedInstanced(cmd.indexCount, 1u, cmd.firstIndex, cmd.baseVertex, sub.chunkId);
+                ++m_arenaDrawsExecuted;
+            }
+        }
+
+        void draw(const HwState &s, uint32_t first, uint32_t count, const NativeDrawCmd *native, const LayerTarget *layer = nullptr,
+                  int minVertAlpha = -1)
+        {
+            rhi::Buffer *vertices = layer ? (layer->vertices ? layer->vertices : m_hudVb.get()) : m_vb.get();
+            size_t vertexOffset = 0u;
+            int meshMinVertA = -1;
+            if (native && native->transient)
+            {
+                vertices = m_nativeVb.get();
+                vertexOffset = native->transientOffset;
+                if (vertices)
+                    updateConstants(*m_worldCb, native->constants, sizeof(native->constants), m_worldCbLast, 1);
+            }
+            else if (native)
+            {
+                if (const MeshSlot *ms = execCache() ? m_meshCache.find(native->meshKey) : nullptr)
+                {
+                    vertices = ms->buf;
+                    meshMinVertA = ms->minVertAlpha;
+                }
+                else if (auto mesh = m_meshes.find(native->meshKey); mesh != m_meshes.end())
+                {
+                    vertices = mesh->second.buf.get();
+                    meshMinVertA = mesh->second.minVertAlpha;
+                    m_meshCache.put({native->meshKey, vertices, static_cast<int16_t>(meshMinVertA), true});
+                }
+                else if (m_gpuWorldReady && native->kind == GSNativeDraw::VcsWorld)
+                {
+                    auto amIt = m_arenaMeshes.find(native->meshKey);
+                    if (amIt != m_arenaMeshes.end() && amIt->second.vbCount > 0u && m_worldVb)
+                    {
+                        amIt->second.lastUsedFrame = m_arenaFrame;
+                        vertices = m_worldVb.get();
+                        vertexOffset = size_t(amIt->second.vbOffset) * 32u;
+                        meshMinVertA = amIt->second.minVertAlpha;
+                    }
+                    else
+                        vertices = nullptr;
+                }
+                else
+                {
+                    vertices = nullptr;
+                    m_meshCache.put({native->meshKey, nullptr, -1, true});
+                }
+                if (vertices)
+                    updateConstants(*m_worldCb, native->constants, sizeof(native->constants), m_worldCbLast, 1);
+            }
+            if (!count || !vertices)
+                return;
+            const bool depthOn = s.zte != 0u && !(s.ztst == 1u && s.zmsk);
+            rhi::Texture *colorTarget = nullptr, *depthTarget = nullptr;
+            float targetW = 0.0f, targetH = 0.0f; // PS2 pixels
+            Scale targetScale;
+            const LayerTarget *target = layer && layer->color ? layer : nullptr; // a target other than the draw's own
+            bindTargetForState(s, layer, colorTarget, depthTarget, targetW, targetH, targetScale);
+
+            // texture: decoded VRAM, another render target, or this target itself (sampled from a copy)
+            rhi::Texture *tex = nullptr;
+            uint8_t texMinAlpha = 0;
+            bool texStochastic = false;
+            Scale rtScale; // the render target read: its pixels per PS2 pixel
+            const bool plainTexture = layer && layer->texture; // a native buffer, read like decoded VRAM
+            if (s.tme && plainTexture)
+                tex = layer->texture;
+            else if (s.tme)
+            {
+                if (s.texIsRt)
+                {
+                    auto it = m_rts.find(s.rtFbp);
+                    if (it != m_rts.end())
+                    {
+                        rtScale = it->second.scale;
+                        if (layer && layer->rtTexture)
+                            tex = layer->rtTexture; // [gta-recomp] an older copy of that target (blurHistoryPick)
+                        else
+                        {
+                            tex = &readable(it->second); // multisampled: a resolved copy, not the bound target
+                            if (s.rtFbp == s.fbp && it->second.samples <= 1u)
+                                tex = feedbackCopy(*tex);
+                        }
+                    }
+                }
+                else
+                {
+                    const ResolvedNonRtTex res = resolveNonRtTex(s.texKey, false);
+                    tex = res.tex;
+                    texMinAlpha = res.minAlpha;
+                    texStochastic = res.stochastic;
+                }
+            }
+
+            bindPass(colorTarget, depthTarget);
+            applyDrawScissor(s, colorTarget, targetScale, target);
+
+            DrawConstants c{};
+            rhi::Sampler *hwSampler = nullptr;
+            (void)resolveSamplersAndFillConstants(s, tex, texStochastic, rtScale, targetScale, plainTexture, target,
+                                                  targetW, targetH, c, hwSampler);
+
+            GsBlend b;
+            uint8_t mask = 0u, afail = 0u;
+            bool zwrite = false, ate = false;
+            resolveAlphaAndBlend(s, tex, texMinAlpha, plainTexture, layer, target, native, meshMinVertA, minVertAlpha,
+                                 depthOn, c, b, mask, zwrite, ate, afail);
+
+            // pass 1: pixels passing the alpha test (or all of them)
+            auto submit = [&](rhi::Pipeline &pipeline)
+            {
+                m_dev.setPipeline(pipeline);
+                m_dev.setVertexBuffer(*vertices, static_cast<uint32_t>(vertexOffset));
+                updateConstants(*m_drawCb, &c, sizeof(c), m_drawCbLast, 0);
+                m_dev.setConstants(0, *m_drawCb);
+                if (native)
+                    m_dev.setConstants(1, *m_worldCb);
+                m_dev.setTexture(0, tex, hwSampler);
+                if (native && native->instanceCount) // [gta-recomp] one draw for all its instances (vs_lit_inst)
+                    m_dev.drawInstanced(count, native->instanceCount, first);
+                else
+                    m_dev.draw(count, first);
+            };
             if (ate && s.atst != 1u && afail != 0u)
             {
                 // AFAIL other than KEEP: draw the passing pixels normally, the failing ones with the AFAIL mask
@@ -3650,7 +4056,7 @@ namespace
                 k *= 0xFF51AFD7ED558CCDull;
                 return static_cast<uint32_t>(k >> 33) & (Sets - 1u);
             }
-            const Slot *find(uint64_t k)
+            Slot *find(uint64_t k)
             {
                 Slot *s = sets[bucket(k)];
                 if (s[0].valid && s[0].key == k)
@@ -3677,6 +4083,14 @@ namespace
                 if (s[1].valid && s[1].key == k)
                     s[1].valid = false;
             }
+            void clear()
+            {
+                for (uint32_t i = 0; i < Sets; ++i)
+                {
+                    sets[i][0].valid = false;
+                    sets[i][1].valid = false;
+                }
+            }
         };
         struct MeshSlot
         {
@@ -3694,6 +4108,7 @@ namespace
             bool stochastic = false;
             bool valid = false;
             uint32_t bindlessSlot = 0;
+            TexBacking *backing = nullptr;
         };
         Cache2Way<TexSlot, 4096u> m_texCache;
         uint32_t m_lastHudSceneFbp = ~0u;
@@ -3738,32 +4153,16 @@ namespace
         };
         std::unordered_map<uint32_t, DroppedSize> m_droppedSize; // [gta-recomp] dropRt / rtFor
         std::unordered_map<uint32_t, Depth> m_depth;
-        struct TexEntry
-        {
-            std::unique_ptr<rhi::Texture> tex;
-            bool stochastic = false;
-            uint8_t minAlpha = 0;
-            uint32_t bindlessSlot = 0;
-        };
         std::unordered_map<uint64_t, TexEntry> m_textures;
+        std::unordered_map<TexDedupKey, std::weak_ptr<TexBacking>, TexDedupHash> m_texDedup;
 
+    public:
         static constexpr uint32_t kInitialWorldVbVerts = 1048576u;   // 32 MiB @ 32 B WorldIn stride
         static constexpr uint32_t kMaxWorldVbVerts = 8388608u;       // 256 MiB cap
         static constexpr uint32_t kInitialWorldIbIndices = 4194304u; // 16 MiB @ 4 B uint32 index
         static constexpr uint32_t kMaxWorldIbIndices = 33554432u;    // 128 MiB cap
 
-        struct ArenaMesh
-        {
-            uint32_t vbOffset = 0;
-            uint32_t vbCount = 0;
-            uint32_t ibOffset = 0;
-            uint32_t ibCount = 0;
-            float aabbMin[3]{};
-            float aabbMax[3]{};
-            float boundingSphere[4]{};
-            int16_t minVertAlpha = -1;
-            std::vector<uint32_t> prefixCounts;
-        };
+    private:
 
         void initWorldArena()
         {
@@ -3847,6 +4246,7 @@ namespace
                 return false;
             if (m_chunkCap > 0u && m_chunkMetaBuf && m_chunkConstBuf)
             {
+                endPass();
                 m_dev.copyBuffer(*newMetaBuf, 0u, *m_chunkMetaBuf, 0u, size_t(m_chunkCap) * sizeof(render::GpuChunkMeta));
                 m_dev.copyBuffer(*newConstBuf, 0u, *m_chunkConstBuf, 0u, size_t(m_chunkCap) * sizeof(render::GpuWorldConstants));
             }
@@ -3904,6 +4304,7 @@ namespace
             std::memcpy(am.aabbMax, aabbMax, sizeof(aabbMax));
             std::memcpy(am.boundingSphere, sphere, sizeof(sphere));
             am.minVertAlpha = m.minVertAlpha;
+            am.lastUsedFrame = m_arenaFrame;
             if (prefixPtr)
                 am.prefixCounts = *prefixPtr;
 
@@ -3957,43 +4358,175 @@ namespace
             m_arenaMeshes.emplace(m.key, std::move(am));
         }
 
-        uint32_t ensureBindlessSlot(TexEntry &entry)
+        void releaseTexEntry(TexEntry &entry)
         {
-            if (entry.bindlessSlot != 0u)
-                return entry.bindlessSlot;
-            if (!m_gpuWorldReady || !entry.tex)
+            if (!entry.backing)
+                return;
+            if (entry.backing.use_count() == 1)
+            {
+                if (entry.backing->hasDedupKey)
+                    m_texDedup.erase(entry.backing->dedupKey);
+                if (entry.backing->bindlessSlot != 0u)
+                {
+                    m_dev.unregisterBindlessTexture(entry.backing->bindlessSlot);
+                    if (m_activeBindlessCount > 0u)
+                        --m_activeBindlessCount;
+                    entry.backing->bindlessSlot = 0u;
+                }
+            }
+            entry.backing.reset();
+        }
+
+        bool tryReuseDedupBacking(uint64_t texKey, const TexDedupKey &dk)
+        {
+            if (!texDedupEnabled())
+                return false;
+            auto it = m_texDedup.find(dk);
+            if (it == m_texDedup.end())
+                return false;
+            std::shared_ptr<TexBacking> existing = it->second.lock();
+            if (!existing || !existing->tex)
+            {
+                m_texDedup.erase(it);
+                return false;
+            }
+            m_textures[texKey].backing = std::move(existing);
+            ++m_texDedupHits;
+            return true;
+        }
+
+        void installNewTexBacking(uint64_t texKey, std::unique_ptr<rhi::Texture> tex, bool stochastic, uint8_t minAlpha,
+                                  bool hasHash, const TexDedupKey &dk)
+        {
+            auto backing = std::make_shared<TexBacking>();
+            backing->tex = std::move(tex);
+            backing->stochastic = stochastic;
+            backing->minAlpha = minAlpha;
+            backing->lastBindlessFrame = m_arenaFrame;
+            if (hasHash && texDedupEnabled() && backing->tex)
+            {
+                TexDedupKey actual = dk;
+                actual.format = uint32_t(backing->tex->desc().format);
+                actual.mipLevels = backing->tex->desc().mipLevels;
+                backing->hasDedupKey = true;
+                backing->dedupKey = actual;
+                m_texDedup[actual] = backing;
+            }
+            m_textures[texKey].backing = std::move(backing);
+        }
+
+        uint32_t ensureBindlessSlot(TexBacking &backing)
+        {
+            if (backing.bindlessSlot != 0u)
+                return backing.bindlessSlot;
+            if (!m_gpuWorldReady || !backing.tex)
                 return 0u;
-            const rhi::TextureDesc &td = entry.tex->desc();
+            const rhi::TextureDesc &td = backing.tex->desc();
             if ((td.usage & (rhi::UsageRenderTarget | rhi::UsageDepth)) != 0u || td.samples > 1u)
                 return 0u;
-            entry.bindlessSlot = m_dev.registerBindlessTexture(entry.tex.get(), nullptr);
-            return entry.bindlessSlot;
+            backing.bindlessSlot = m_dev.registerBindlessTexture(backing.tex.get(), nullptr);
+            if (backing.bindlessSlot != 0u)
+            {
+                ++m_activeBindlessCount;
+                backing.lastBindlessFrame = m_arenaFrame;
+            }
+            return backing.bindlessSlot;
         }
 
         uint32_t resolveBindlessTexSlot(uint64_t texKey)
         {
             if (!m_gpuWorldReady)
                 return 0u;
-            if (const TexSlot *ts = execCache() ? m_texCache.find(texKey) : nullptr)
+            return resolveNonRtTex(texKey, true).bindlessSlot;
+        }
+
+        void trimBindlessPool()
+        {
+            static const bool trimOn = !(std::getenv("PS2X_HW_ARENA_TRIM") && *std::getenv("PS2X_HW_ARENA_TRIM") == '0');
+            if (!trimOn || !m_gpuWorldReady)
+                return;
+            const uint32_t maxSlots = m_dev.capabilities().maxBindlessTextures;
+            if (maxSlots == 0u || m_activeBindlessCount * 100u < uint64_t(maxSlots) * 80u)
+                return;
+            std::vector<TexBacking *> stale;
+            stale.reserve(64u);
+            for (const auto &kv : m_textures)
             {
-                if (ts->bindlessSlot != 0u)
-                    return ts->bindlessSlot;
+                TexBacking *b = kv.second.backing.get();
+                if (b && b->bindlessSlot != 0u && b->lastBindlessFrame + 300u < m_arenaFrame)
+                    stale.push_back(b);
             }
-            auto it = m_textures.find(texKey);
-            if (it == m_textures.end() || !it->second.tex)
-                return 0u;
-            const uint32_t slot = ensureBindlessSlot(it->second);
-            if (slot != 0u && execCache())
-                m_texCache.put({texKey, it->second.tex.get(), it->second.minAlpha, it->second.stochastic, true, slot});
-            return slot;
+            if (stale.empty())
+                return;
+            std::sort(stale.begin(), stale.end());
+            stale.erase(std::unique(stale.begin(), stale.end()), stale.end());
+            const size_t retireCount = std::min<size_t>(32u, stale.size());
+            std::nth_element(stale.begin(), stale.begin() + static_cast<ptrdiff_t>(retireCount), stale.end(),
+                             [](const TexBacking *a, const TexBacking *b) { return a->lastBindlessFrame < b->lastBindlessFrame; });
+            bool retiredAny = false;
+            for (size_t i = 0; i < retireCount; ++i)
+            {
+                TexBacking *b = stale[i];
+                if (b->bindlessSlot != 0u)
+                {
+                    m_dev.unregisterBindlessTexture(b->bindlessSlot);
+                    b->bindlessSlot = 0u;
+                    if (m_activeBindlessCount > 0u)
+                        --m_activeBindlessCount;
+                    retiredAny = true;
+                }
+            }
+            if (retiredAny)
+                m_texCache.clear();
+        }
+
+        void logArenaStatsIfEnabled()
+        {
+            static const bool enabled = std::getenv("PS2X_HW_ARENA_STATS") && *std::getenv("PS2X_HW_ARENA_STATS") != '0';
+            if (!enabled || !m_gpuWorldReady)
+                return;
+            static uint64_t logFrames = 0;
+            static auto since = ps2x::hostNow();
+            ++logFrames;
+            if (ps2x::hostNow() - since < std::chrono::seconds(5))
+                return;
+            std::fprintf(stderr,
+                         "[world-arena] frames=%llu arenaDraws=%llu fallback=%llu(tr=%llu,rt=%llu,mesh=%llu,idx=%llu,tex=%llu,cap=%llu) "
+                         "frameChunks=%u chunksResident=%zu vb=%u/%u(%u%%) ib=%u/%u(%u%%) bindless=%u/%u texDedupHits=%llu\n",
+                         static_cast<unsigned long long>(logFrames),
+                         static_cast<unsigned long long>(m_arenaDrawsExecuted),
+                         static_cast<unsigned long long>(m_arenaFallbackDraws),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[1]),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[2]),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[3]),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[4]),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[5]),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[6]),
+                         m_frameChunkBase, m_arenaMeshes.size(),
+                         m_vbAlloc.allocatedCount(), m_vbAlloc.capacity(), m_vbAlloc.utilizationPercent(),
+                         m_ibAlloc.allocatedCount(), m_ibAlloc.capacity(), m_ibAlloc.utilizationPercent(),
+                         m_activeBindlessCount, m_dev.capabilities().maxBindlessTextures,
+                         static_cast<unsigned long long>(m_texDedupHits));
+            m_arenaDrawsExecuted = m_arenaFallbackDraws = logFrames = 0u;
+            std::memset(m_arenaFallbackByReason, 0, sizeof(m_arenaFallbackByReason));
+            since = ps2x::hostNow();
         }
 
         bool m_gpuWorldReady = false;
         std::unique_ptr<rhi::Buffer> m_worldVb, m_worldIb, m_chunkIdVb, m_chunkMetaBuf, m_chunkConstBuf;
         uint32_t m_worldVbCapVerts = 0, m_worldIbCapIndices = 0, m_chunkCap = 0;
+        uint32_t m_activeBindlessCount = 0;
         render::ArenaFreeList m_vbAlloc, m_ibAlloc;
         uint64_t m_arenaFrame = 0;
+        uint32_t m_frameChunkBase = 0;
+        size_t m_arenaBatchPreparedUntil = 0;
+        uint64_t m_arenaDrawsExecuted = 0, m_arenaFallbackDraws = 0, m_texDedupHits = 0;
+        uint64_t m_arenaFallbackByReason[7]{};
         std::unordered_map<uint64_t, ArenaMesh> m_arenaMeshes;
+        std::vector<render::GpuChunkMeta> m_batchMetaTmp;
+        std::vector<render::GpuWorldConstants> m_batchConstTmp;
+        std::vector<PreparedArenaCmd> m_preparedArenaCmds;
+        std::vector<ArenaSubDraw> m_preparedArenaSubs;
         std::unique_ptr<rhi::Sampler> m_linearClampRepeat, m_linearRepeatClamp;
         std::vector<uint32_t> m_arenaTmpIndices, m_arenaTmpPrefix;
         std::unique_ptr<rhi::Texture> m_display, m_feedback;
@@ -6482,7 +7015,7 @@ namespace
                     return false;
                 finishNativeGroup();
                 ++m_meshHits;
-                lru->second = m_frameIndex;
+                lru->second.frame = m_frameIndex;
                 f.cmds.push_back({CmdType::NativeDraw, static_cast<uint32_t>(f.nativeDraws.size())});
                 f.nativeDraws.push_back(nd);
                 m_group.frame = nullptr;
@@ -6653,7 +7186,7 @@ namespace
             if (lru != m_meshLru.end())
             {
                 ++m_meshHits;
-                lru->second = m_frameIndex;
+                lru->second.frame = m_frameIndex;
                 return;
             }
             if (nd && tryFirstSeenTransient(f, *nd, key, bytes, size_t(stride) * count))
@@ -6682,9 +7215,14 @@ namespace
             else
                 f.meshes[slot] = std::move(mc);
             ++m_meshPromoted;
-            m_meshLru[key] = m_frameIndex;
+            const uint32_t worldVerts = (kind == GSNativeDraw::VcsWorld && stride == 32u) ? count : 0u;
+            m_worldArenaVerts += worldVerts;
+            m_meshLru[key] = {m_frameIndex, worldVerts};
+            static const bool arenaTrim = !(std::getenv("PS2X_HW_ARENA_TRIM") && *std::getenv("PS2X_HW_ARENA_TRIM") == '0');
             if (m_meshLru.size() > maxMeshes())
-                evictMeshes();
+                evictMeshes(false);
+            else if (arenaTrim && m_worldArenaVerts * 100ull >= uint64_t(RhiExecutor::kMaxWorldVbVerts) * 85u)
+                evictMeshes(true);
         }
 
         bool extendNativeGroup(Frame &f, const NativeDrawCmd &nd, const GSNativeDraw &draw)
@@ -6771,7 +7309,7 @@ namespace
                 if (pruneMerge && lru != m_meshLru.end())
                 {
                     ++m_meshHits;
-                    lru->second = m_frameIndex;
+                    lru->second.frame = m_frameIndex;
                     g.deferred = false;
                     g.parts.clear();
                     g.frame = nullptr;
@@ -6803,7 +7341,7 @@ namespace
                 if (pruneMerge && lru != m_meshLru.end())
                 {
                     ++m_meshHits;
-                    lru->second = m_frameIndex;
+                    lru->second.frame = m_frameIndex;
                     needMesh = false;
                 }
                 else if (tryFirstSeenTransient(f, d, g.key, g.bytes.data(), g.bytes.size()))
@@ -6829,20 +7367,39 @@ namespace
             g.frame = nullptr;
         }
 
-        void evictMeshes()
+        void evictMeshes(bool gradualWorldTrim = false)
         {
-            ++m_meshEvicts;
-            std::vector<std::pair<uint64_t, uint64_t>> byAge(m_meshLru.begin(), m_meshLru.end());
-            const size_t evictCount = byAge.size() / 4;
+            std::vector<std::pair<uint64_t, MeshLruEntry>> byAge;
+            if (gradualWorldTrim)
+            {
+                byAge.reserve(m_meshLru.size());
+                for (const auto &kv : m_meshLru)
+                {
+                    if (kv.second.worldVerts > 0u && kv.second.frame + 300u < m_frameIndex)
+                        byAge.push_back(kv);
+                }
+                if (byAge.empty())
+                    return;
+            }
+            else
+            {
+                ++m_meshEvicts;
+                byAge.assign(m_meshLru.begin(), m_meshLru.end());
+            }
+            const size_t evictCount = gradualWorldTrim ? std::min<size_t>(32u, byAge.size()) : (byAge.size() / 4);
             if (evictCount > 0u && evictCount < byAge.size())
                 std::nth_element(byAge.begin(), byAge.begin() + static_cast<ptrdiff_t>(evictCount), byAge.end(),
-                                 [](const auto &a, const auto &b) { return a.second < b.second; });
+                                 [](const auto &a, const auto &b) { return a.second.frame < b.second.frame; });
             Frame &f = *m_frame;
             for (size_t i = 0; i < evictCount; ++i)
             {
-                if (byAge[i].second == m_frameIndex)
+                if (byAge[i].second.frame == m_frameIndex)
                     continue;
                 const uint64_t key = byAge[i].first;
+                if (m_worldArenaVerts >= byAge[i].second.worldVerts)
+                    m_worldArenaVerts -= byAge[i].second.worldVerts;
+                else
+                    m_worldArenaVerts = 0u;
                 f.cmds.push_back({CmdType::MeshDelete, static_cast<uint32_t>(f.meshDeletes.size())});
                 f.meshDeletes.push_back(key);
                 m_meshLru.erase(key);
@@ -7826,6 +8383,13 @@ namespace
                         d.format = r.format;
                         job->made = dev.createTextureLevels(d, levels, n);
                         job->bytes = r.gpuBytes(n > 1u);
+                        if (job->made && !r.levels.empty())
+                        {
+                            job->hash = render::textureHash128(r.levels.data(), r.levels.size());
+                            job->contentFormat = uint32_t(job->made->desc().format);
+                            job->contentMips = job->made->desc().mipLevels;
+                            job->hasHash = true;
+                        }
                     }
                     else if (job->levels > 1u && r.pixels.size() == size_t(job->w) * job->h)
                     {
@@ -7835,6 +8399,13 @@ namespace
                         const uint32_t n = mipLevels(r.pixels, job->mips, job->w, job->h, levels);
                         job->made = dev.createTextureLevels(d, levels, n);
                         job->bytes = r.gpuBytes(true);
+                        if (job->made && !r.pixels.empty())
+                        {
+                            job->hash = render::textureHash128(r.pixels.data(), r.pixels.size() * 4u);
+                            job->contentFormat = uint32_t(job->made->desc().format);
+                            job->contentMips = job->made->desc().mipLevels;
+                            job->hasHash = true;
+                        }
                         std::vector<uint32_t>().swap(job->mips);
                     }
                     else
@@ -7843,6 +8414,13 @@ namespace
                         d.mipLevels = 1;
                         job->made = dev.createTexture(d, r.pixels.data(), job->w * 4u);
                         job->bytes = r.gpuBytes(false);
+                        if (job->made && !r.pixels.empty())
+                        {
+                            job->hash = render::textureHash128(r.pixels.data(), r.pixels.size() * 4u);
+                            job->contentFormat = uint32_t(job->made->desc().format);
+                            job->contentMips = job->made->desc().mipLevels;
+                            job->hasHash = true;
+                        }
                     }
                     if (!job->made)
                         std::fprintf(stderr, "[textures] texture %ux%u (format %u) not made\n", job->w, job->h, unsigned(d.format));
@@ -7875,6 +8453,13 @@ namespace
                 }
                 else
                     job->made = dev.createTexture(d, job->pixels.data(), job->w * 4u);
+                if (job->made && !job->pixels.empty())
+                {
+                    job->hash = render::textureHash128(job->pixels.data(), job->pixels.size() * 4u);
+                    job->contentFormat = uint32_t(job->made->desc().format);
+                    job->contentMips = job->made->desc().mipLevels;
+                    job->hasHash = true;
+                }
                 job->bytes = (job->pixels.size() + job->mips.size()) * 4u;
                 std::vector<uint32_t>().swap(job->pixels); // the memory back now, not when the frame is recycled
                 std::vector<uint32_t>().swap(job->mips);
@@ -8319,7 +8904,13 @@ namespace
         }
         uint64_t m_skippedUploads = 0;
         std::unordered_map<uint64_t, uint64_t> m_texLru;  // key -> last frame used
-        std::unordered_map<uint64_t, uint64_t> m_meshLru; // [gta-recomp] native draws' meshes: key -> last frame used
+        struct MeshLruEntry
+        {
+            uint64_t frame = 0;
+            uint32_t worldVerts = 0;
+        };
+        std::unordered_map<uint64_t, MeshLruEntry> m_meshLru; // [gta-recomp] native draws' meshes: key -> last frame + world size
+        uint64_t m_worldArenaVerts = 0;
         std::unordered_map<uint32_t, RtInfo> m_rts;       // fbp -> extent (game thread's view)
         struct TexBindInput // [gta-recomp] bindTexture cache (see there)
         {

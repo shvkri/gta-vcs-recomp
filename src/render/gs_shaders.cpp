@@ -53,6 +53,11 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "dxbc/gpu_selftest_cs.h"
 #include "dxbc/gpu_selftest_vs.h"
 #include "dxbc/gpu_selftest_ps.h"
+#include "dxbc/gs_world_arena_vs.h"
+#include "dxbc/gs_world_arena_ps.h"
+#include "dxbc/gs_world_arena_ps_dual.h"
+#include "dxbc/gs_world_arena_ps_noz.h"
+#include "dxbc/gs_world_arena_ps_dual_noz.h"
 #endif
 #if defined(VCS_HAVE_VULKAN)
 #include "spirv/gs_draw_vs.h"
@@ -104,6 +109,11 @@ using BYTE = unsigned char; // fxc's /Fh headers declare `const BYTE name[]`
 #include "spirv/gpu_selftest_cs.h"
 #include "spirv/gpu_selftest_vs.h"
 #include "spirv/gpu_selftest_ps.h"
+#include "spirv/gs_world_arena_vs.h"
+#include "spirv/gs_world_arena_ps.h"
+#include "spirv/gs_world_arena_ps_dual.h"
+#include "spirv/gs_world_arena_ps_noz.h"
+#include "spirv/gs_world_arena_ps_dual_noz.h"
 #endif
 
 namespace render
@@ -149,6 +159,12 @@ namespace render
             {kGpuSelfTestCS, sizeof(kGpuSelfTestCS)},
             {kGpuSelfTestVS, sizeof(kGpuSelfTestVS)},
             {kGpuSelfTestPS, sizeof(kGpuSelfTestPS)},
+            {kGsWorldArenaVS, sizeof(kGsWorldArenaVS)},
+            {
+                {{kGsWorldArenaPSNoZ, sizeof(kGsWorldArenaPSNoZ)}, {kGsWorldArenaPS, sizeof(kGsWorldArenaPS)}},
+                {{kGsWorldArenaPSDualNoZ, sizeof(kGsWorldArenaPSDualNoZ)},
+                 {kGsWorldArenaPSDual, sizeof(kGsWorldArenaPSDual)}},
+            },
         };
         if (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12) // (DXBC runs on D3D12 as it is)
             return dxbc;
@@ -192,6 +208,13 @@ namespace render
             {kGpuSelfTestCS_spv, sizeof(kGpuSelfTestCS_spv)},
             {kGpuSelfTestVS_spv, sizeof(kGpuSelfTestVS_spv)},
             {kGpuSelfTestPS_spv, sizeof(kGpuSelfTestPS_spv)},
+            {kGsWorldArenaVS_spv, sizeof(kGsWorldArenaVS_spv)},
+            {
+                {{kGsWorldArenaPSNoZ_spv, sizeof(kGsWorldArenaPSNoZ_spv)},
+                 {kGsWorldArenaPS_spv, sizeof(kGsWorldArenaPS_spv)}},
+                {{kGsWorldArenaPSDualNoZ_spv, sizeof(kGsWorldArenaPSDualNoZ_spv)},
+                 {kGsWorldArenaPSDual_spv, sizeof(kGsWorldArenaPSDual_spv)}},
+            },
         };
         if (backend == rhi::Backend::Vulkan)
             return spirv;

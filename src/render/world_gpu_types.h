@@ -35,7 +35,7 @@ namespace render
         int32_t texSizeWrap[4];
         int32_t region[4];
         int32_t blendCPremul[4];
-        float texScaleFilter[4]; // xy: replacement tex scale (tw->actual), z: filterDest.z, w: 0
+        float texScaleFilter[4]; // xy: replacement tex scale (tw->actual), z: filterDest.z, w: s.fix scalar
         float fogColor[4];       // rgb 0..255, a: 0
     };
     static_assert(sizeof(GpuWorldConstants) == 384u && (sizeof(GpuWorldConstants) % 16u) == 0u);
@@ -128,6 +128,13 @@ namespace render
             for (const Block &b : m_free)
                 freeSum += b.count;
             return freeSum >= m_capacity ? 0u : static_cast<uint32_t>(m_capacity - freeSum);
+        }
+
+        uint32_t utilizationPercent() const
+        {
+            if (m_capacity == 0u)
+                return 0u;
+            return static_cast<uint32_t>((uint64_t(allocatedCount()) * 100ull) / m_capacity);
         }
 
         uint32_t trailingFreeCount() const

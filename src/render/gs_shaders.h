@@ -31,6 +31,8 @@ namespace render
         rhi::ShaderCode gpuSelfTestCS; // M1 compute->indirect GPU self-test (shaders/gpu_selftest.hlsl)
         rhi::ShaderCode gpuSelfTestVS;
         rhi::ShaderCode gpuSelfTestPS;
+        rhi::ShaderCode worldArenaVS;     // M2 WorldArena bindless vertex shader (shaders/gs_draw.hlsl)
+        rhi::ShaderCode worldArenaPS[2][2]; // M2 WorldArena bindless PS: [dual][shaderDepth]
     };
 
     // The backend's shaders (empty for the null backend, which never runs them).

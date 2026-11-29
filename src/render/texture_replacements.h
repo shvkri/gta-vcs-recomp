@@ -11,7 +11,15 @@
 
 namespace render
 {
+    struct TextureHash128
+    {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        bool operator==(const TextureHash128 &) const = default;
+    };
+
     uint64_t textureHash(const void *data, size_t bytes);
+    TextureHash128 textureHash128(const void *data, size_t bytes);
 
     struct ReplacementImage
     {

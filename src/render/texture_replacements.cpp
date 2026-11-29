@@ -28,6 +28,12 @@ namespace render
 {
     uint64_t textureHash(const void *data, size_t bytes) { return XXH3_64bits(data, bytes); }
 
+    TextureHash128 textureHash128(const void *data, size_t bytes)
+    {
+        const XXH128_hash_t h = XXH3_128bits(data, bytes);
+        return {h.low64, h.high64};
+    }
+
     namespace
     {
         struct Name

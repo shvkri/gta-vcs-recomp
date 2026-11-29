@@ -245,6 +245,7 @@ namespace vcs
 
         int checkGpuM2Rhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
         int checkWorldArenaRhi(rhi::Device &dev, rhi::Backend bk, rhi::Pipeline &gp);
+        int checkWorldArenaBindless(rhi::Device &dev, rhi::Backend bk);
 
         int checkWorldArenaTypes()
         {
@@ -532,6 +533,7 @@ namespace vcs
                 {
                     fails += checkGpuM2Rhi(*dev, bk, *gp);
                     fails += checkWorldArenaRhi(*dev, bk, *gp);
+                    fails += checkWorldArenaBindless(*dev, bk);
                 }
                 else
                     ++fails;
@@ -885,6 +887,169 @@ namespace vcs
             dev.unregisterBindlessTexture(slotB);
             for (uint32_t s = 0u; s < 10u; ++s)
                 dev.setBindlessSampler(s, nullptr);
+            return ok ? 0 : 1;
+        }
+
+        // Task 4 end-to-end shader test: executes real gsShaders(bk).worldArenaVS + worldArenaPS[0][0]
+        // through WorldArena 2-stream IA (WorldIn 32B + CHUNK_ID instanceRate), 32-bit IB from buildWorldStripIndices,
+        // t8 GpuChunkMeta, t9 GpuWorldConstants, Set 1 bindless texture & samplerSlot, and startInstance = 1.
+        int checkWorldArenaBindless(rhi::Device &dev, rhi::Backend bk)
+        {
+            const render::GsShaders &sh = render::gsShaders(bk);
+            if (!sh.worldArenaVS.data || !sh.worldArenaPS[0][0].data)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu world-arena-bindless (%s) stage=shaders\n", rhi::backendName(bk));
+                return 1;
+            }
+            struct WorldV
+            {
+                float x, y, z;
+                float u, v, q;
+                uint32_t col;
+            };
+            static_assert(sizeof(WorldV) == 28u);
+            uint8_t vbBytes[4u * 32u]{};
+            const float xs[4] = {0.0f, 640.0f, 0.0f, 640.0f};
+            const float ys[4] = {0.0f, 0.0f, 448.0f, 448.0f};
+            for (uint32_t i = 0; i < 4u; ++i)
+            {
+                const WorldV wv{xs[i], ys[i], 0.5f, 0.5f, 0.5f, 1.0f, 0x80808080u};
+                std::memcpy(vbBytes + size_t(i) * 32u, &wv, sizeof(wv));
+            }
+            std::vector<uint32_t> indices;
+            float aabbMin[3]{}, aabbMax[3]{}, sphere[4]{};
+            render::buildWorldStripIndices(vbBytes, 4u, indices, nullptr, aabbMin, aabbMax, sphere);
+
+            const uint32_t chunkIds[2] = {0u, 1u};
+            const uint8_t texPx[16] = {
+                255u, 128u, 64u, 255u, 255u, 128u, 64u, 255u,
+                255u, 128u, 64u, 255u, 255u, 128u, 64u, 255u,
+            };
+            struct DrawCb
+            {
+                float targetRtFix[4];
+                int32_t tmeTfxTccFst[4];
+                int32_t linearIipFgeAte[4];
+                int32_t atstArefAfailRt[4];
+                int32_t texSizeWrap[4];
+                int32_t region[4];
+                float rtOrigin[4];
+                int32_t blendCPremul[4];
+                float fogColor[4];
+                float filterSize[4];
+                float filterDest[4];
+            };
+            static_assert(sizeof(DrawCb) == 176u);
+            DrawCb dc{};
+            dc.targetRtFix[0] = 640.0f;
+            dc.targetRtFix[1] = 448.0f;
+            dc.targetRtFix[3] = 128.0f;
+
+            auto rt = dev.createTexture({64u, 64u, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "wab rt"});
+            auto tex = dev.createTexture({2u, 2u, rhi::Format::RGBA8, rhi::UsageSampled, "wab tex"}, texPx, 8u);
+            auto samp = dev.createSampler({rhi::Filter::Nearest, rhi::Wrap::Clamp, rhi::Wrap::Clamp});
+            auto vb = dev.createBuffer({sizeof(vbBytes), rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "wab vb"}, vbBytes);
+            auto ib = dev.createBuffer({indices.size() * sizeof(uint32_t), rhi::BufferUsage::Index | rhi::BufferUsage::Storage, false, "wab ib"},
+                                       indices.data());
+            auto idVb = dev.createBuffer({sizeof(chunkIds), rhi::BufferUsage::Vertex, false, "wab ids"}, chunkIds);
+            auto cb = dev.createBuffer({sizeof(dc), rhi::BufferUsage::Constant, true, "wab drawcb"}, &dc);
+            auto metaBuf = dev.createBuffer(
+                {2u * sizeof(render::GpuChunkMeta), rhi::BufferUsage::Storage, false, "wab meta", sizeof(render::GpuChunkMeta)});
+            auto constBuf = dev.createBuffer(
+                {2u * sizeof(render::GpuWorldConstants), rhi::BufferUsage::Storage, false, "wab const", sizeof(render::GpuWorldConstants)});
+
+            rhi::PipelineDesc pd{};
+            pd.vertex = sh.worldArenaVS;
+            pd.pixel = sh.worldArenaPS[0][0];
+            pd.attributes = {
+                {"POSITION", 0, rhi::VertexFormat::Float3, 0u, 0u, false},
+                {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12u, 0u, false},
+                {"COLOR", 0, rhi::VertexFormat::UInt1, 24u, 0u, false},
+                {"CHUNK_ID", 0, rhi::VertexFormat::UInt1, 0u, 1u, true},
+            };
+            pd.stride = 32u;
+            pd.instanceStride = 4u;
+            pd.topology = rhi::Topology::Triangles;
+            pd.depthClip = false;
+            pd.bindless = true;
+            pd.name = "selftest world arena bindless";
+            auto pipe = dev.createPipeline(pd);
+
+            if (!rt || !tex || !samp || !vb || !ib || !idVb || !cb || !metaBuf || !constBuf || !pipe || indices.size() != 6u)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu world-arena-bindless (%s) stage=create\n", rhi::backendName(bk));
+                return 1;
+            }
+            const uint32_t slot = dev.registerBindlessTexture(tex.get());
+            dev.setBindlessSampler(0u, samp.get());
+            if (slot == 0u)
+            {
+                std::fprintf(stderr, "[selftest] FAIL gpu world-arena-bindless (%s) stage=slot\n", rhi::backendName(bk));
+                dev.setBindlessSampler(0u, nullptr);
+                return 1;
+            }
+
+            render::GpuChunkMeta metas[2]{};
+            metas[1].texSlot = slot;
+            metas[1].samplerSlot = 0u;
+            metas[1].firstIndex = 0u;
+            metas[1].indexCount = static_cast<uint32_t>(indices.size());
+            metas[1].baseVertex = 0;
+            metas[1].flags = 3u;
+            dev.updateBufferRegion(*metaBuf, 0u, metas, sizeof(metas));
+
+            render::GpuWorldConstants consts[2]{};
+            // chunkId = 0 is zero-poisoned; chunkId = 1 holds identity GS window / clip / UV / color transform.
+            consts[1].nat[0][0] = 1.0f;
+            consts[1].nat[1][1] = 1.0f;
+            consts[1].nat[2][2] = 1.0f;
+            consts[1].nat[3][3] = 1.0f;
+            consts[1].nat[4][0] = 1.0f;
+            consts[1].nat[5][1] = 1.0f;
+            consts[1].nat[6][2] = 1.0f;
+            consts[1].nat[7][0] = consts[1].nat[7][1] = consts[1].nat[7][2] = consts[1].nat[7][3] = 1.0f;
+            consts[1].nat[9][0] = consts[1].nat[9][1] = consts[1].nat[9][2] = consts[1].nat[9][3] = 255.0f;
+            consts[1].nat[11][0] = 1.0f;
+            consts[1].nat[12][1] = 1.0f;
+            consts[1].nat[13][2] = 1.0f;
+            consts[1].nat[14][3] = 1.0f;
+            consts[1].nat31[2] = 1.0f;
+            consts[1].tmeTfxTccFst[0] = 1; // tme
+            consts[1].tmeTfxTccFst[2] = 1; // tcc
+            consts[1].tmeTfxTccFst[3] = 1; // fst
+            consts[1].linearIipFgeAte[1] = 1; // iip
+            consts[1].texSizeWrap[0] = 2;
+            consts[1].texSizeWrap[1] = 2;
+            consts[1].texSizeWrap[2] = 1; // clamp
+            consts[1].texSizeWrap[3] = 1;
+            consts[1].texScaleFilter[3] = 128.0f;
+            dev.updateBufferRegion(*constBuf, 0u, consts, sizeof(consts));
+
+            rhi::PassDesc pass{};
+            pass.color = rt.get();
+            pass.clearColor = true;
+            pass.name = "world-arena-bindless";
+            dev.beginPass(pass);
+            dev.setPipeline(*pipe);
+            dev.setConstants(0u, *cb);
+            dev.setGraphicsStorageBuffer(0u, metaBuf.get());
+            dev.setGraphicsStorageBuffer(1u, constBuf.get());
+            dev.setVertexBufferSlot(0u, vb.get(), 0u, 32u);
+            dev.setVertexBufferSlot(1u, idVb.get(), 0u, 4u);
+            dev.setIndexBuffer(*ib, true);
+            dev.drawIndexedInstanced(static_cast<uint32_t>(indices.size()), 1u, 0u, 0, 1u);
+            dev.endPass();
+
+            std::vector<uint8_t> px(64u * 64u * 4u, 0u);
+            const bool readOk = dev.readTexture(*rt, 0u, 0u, 64u, 64u, px.data(), 64u * 4u);
+            const size_t off = (32u * 64u + 32u) * 4u;
+            const bool ok = readOk && px[off + 0] >= 253u && std::abs(int(px[off + 1]) - 128) <= 2 &&
+                            std::abs(int(px[off + 2]) - 64) <= 2 && px[off + 3] >= 253u;
+            std::fprintf(stderr, "[selftest] %s gpu world-arena-bindless (%s): rgba=(%u,%u,%u,%u)\n",
+                         ok ? "ok  " : "FAIL", rhi::backendName(bk), px[off + 0], px[off + 1], px[off + 2], px[off + 3]);
+
+            dev.unregisterBindlessTexture(slot);
+            dev.setBindlessSampler(0u, nullptr);
             return ok ? 0 : 1;
         }
     }

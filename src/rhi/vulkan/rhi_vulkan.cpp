@@ -2302,6 +2302,7 @@ namespace rhi
                 m_caps.compute = true;
                 m_caps.indirectCount = (have12.drawIndirectCount == VK_TRUE);
                 const bool bindlessFeats = have12.descriptorIndexing && have12.shaderSampledImageArrayNonUniformIndexing &&
+                                           supported.shaderSampledImageArrayDynamicIndexing &&
                                            have12.descriptorBindingPartiallyBound &&
                                            have12.descriptorBindingSampledImageUpdateAfterBind && have12.runtimeDescriptorArray;
                 const bool bindlessLimits =
@@ -2335,6 +2336,7 @@ namespace rhi
                 f2.features.dualSrcBlend = VK_TRUE;
                 f2.features.depthClamp = VK_TRUE;
                 f2.features.shaderClipDistance = VK_TRUE;
+                f2.features.shaderSampledImageArrayDynamicIndexing = m_caps.bindlessTextures ? VK_TRUE : VK_FALSE;
                 f2.features.samplerAnisotropy = supported.samplerAnisotropy;
                 f2.features.textureCompressionBC = supported.textureCompressionBC;
                 std::vector<const char *> extensions;
