@@ -547,18 +547,29 @@ namespace
                 return false;
         }
 
-        Vec4 xformedSphA[256];
-        uint8_t hitSphA[256];
+        Vec4 xformedSphA[32];
+        uint8_t hitSphA[32];
         uint32_t hitSphACount = 0u;
+        Vec4 *xformedSphAPtr = xformedSphA;
+        uint8_t *hitSphAPtr = hitSphA;
+        if (numSpheresA > 32u)
+        {
+            static thread_local std::vector<Vec4> xformedSphAHeap;
+            static thread_local std::vector<uint8_t> hitSphAHeap;
+            xformedSphAHeap.resize(numSpheresA);
+            hitSphAHeap.resize(numSpheresA);
+            xformedSphAPtr = xformedSphAHeap.data();
+            hitSphAPtr = hitSphAHeap.data();
+        }
         for (uint32_t i = 0; i < numSpheresA; ++i)
         {
             const uint8_t *sp = spheresAPtr + i * 0x20u;
             const __m128 local = _mm_setr_ps(rdF32(sp + 0), rdF32(sp + 4), rdF32(sp + 8), 0.0f);
             const __m128 tr = vuTransformPoint(mAinB[0], mAinB[1], mAinB[2], mAinB[3], local);
-            _mm_store_ps(&xformedSphA[i].x, tr);
-            xformedSphA[i].w = rdF32(sp + 12);
-            if (sphereOverlapsAabb(xformedSphA[i], colBMin, colBMax))
-                hitSphA[hitSphACount++] = static_cast<uint8_t>(i);
+            _mm_storeu_ps(&xformedSphAPtr[i].x, tr);
+            xformedSphAPtr[i].w = rdF32(sp + 12);
+            if (sphereOverlapsAabb(xformedSphAPtr[i], colBMin, colBMax))
+                hitSphAPtr[hitSphACount++] = static_cast<uint8_t>(i);
         }
 
         if (hitSphACount == 0u && numLinesA == 0u)
@@ -570,13 +581,20 @@ namespace
         // Broadphase colB spheres in A space.
         const uint8_t numSpheresB = colBBytes[0x34u];
         const uint8_t *spheresBPtr = nullptr;
-        uint8_t hitSphB[256];
+        uint8_t hitSphB[32];
+        uint8_t *hitSphBPtr = hitSphB;
         uint32_t hitSphBCount = 0u;
         if (numSpheresB != 0u)
         {
             spheresBPtr = colFastPtr(rdram, rdU32(colBBytes + 0x38u), static_cast<uint64_t>(numSpheresB) * 0x20u, false);
             if (!spheresBPtr)
                 return false;
+            if (numSpheresB > 32u)
+            {
+                static thread_local std::vector<uint8_t> hitSphBHeap;
+                hitSphBHeap.resize(numSpheresB);
+                hitSphBPtr = hitSphBHeap.data();
+            }
             __m128 mBinA[4];
             buildRelMatrix(matB, matA, mBinA);
             const float colAMin[3] = {rdF32(colABytes + 0x10u), rdF32(colABytes + 0x14u), rdF32(colABytes + 0x18u)};
@@ -590,15 +608,14 @@ namespace
                 _mm_storeu_ps(&sB.x, tr);
                 sB.w = rdF32(sp + 12);
                 if (sphereOverlapsAabb(sB, colAMin, colAMax))
-                    hitSphB[hitSphBCount++] = static_cast<uint8_t>(i);
+                    hitSphBPtr[hitSphBCount++] = static_cast<uint8_t>(i);
             }
         }
 
         // Broadphase colB boxes against sphereA_in_B.
         const uint16_t numBoxesB = rdU16(colBBytes + 0x30u);
         const uint8_t *boxesBPtr = nullptr;
-        uint16_t hitBoxesStack[256];
-        std::vector<uint16_t> hitBoxesHeap;
+        uint16_t hitBoxesStack[64];
         uint16_t *hitBoxesB = hitBoxesStack;
         uint32_t hitBoxesBCount = 0u;
         if (numBoxesB != 0u)
@@ -606,8 +623,9 @@ namespace
             boxesBPtr = colFastPtr(rdram, rdU32(colBBytes + 0x40u), static_cast<uint64_t>(numBoxesB) * 0x30u, false);
             if (!boxesBPtr)
                 return false;
-            if (numBoxesB > 256u)
+            if (numBoxesB > 64u)
             {
+                static thread_local std::vector<uint16_t> hitBoxesHeap;
                 hitBoxesHeap.resize(numBoxesB);
                 hitBoxesB = hitBoxesHeap.data();
             }
@@ -630,11 +648,11 @@ namespace
         const uint8_t *trisBPtr = nullptr;
         const uint8_t *vertsBPtr = nullptr;
         const uint8_t *normalsBPtr = nullptr;
-        uint32_t hitTrisStack[600];
-        std::vector<uint32_t> hitTrisHeap;
+        uint32_t hitTrisStack[128];
         uint32_t *hitTrisB = hitTrisStack;
-        uint32_t hitTrisCap = 600u;
+        uint32_t hitTrisCap = 128u;
         uint32_t hitTrisCount = 0u;
+        std::vector<uint32_t> *hitTrisHeapPtr = nullptr;
 
         if (numTrisB != 0u)
         {
@@ -658,7 +676,6 @@ namespace
                 const int32_t clampedEnd = std::min<int32_t>(end, static_cast<int32_t>(numTrisB));
                 if (clampedStart >= clampedEnd)
                     return;
-                Vu0RoundGuard vuRound;
                 for (int32_t t = clampedStart; t < clampedEnd; ++t)
                 {
                     const uint8_t *tri = trisBPtr + static_cast<uint32_t>(t) * 8u;
@@ -670,11 +687,15 @@ namespace
                     {
                         if (hitTrisCount == hitTrisCap)
                         {
-                            if (hitTrisHeap.empty())
+                            if (!hitTrisHeapPtr)
+                            {
+                                static thread_local std::vector<uint32_t> hitTrisHeap;
                                 hitTrisHeap.assign(hitTrisStack, hitTrisStack + hitTrisCount);
+                                hitTrisHeapPtr = &hitTrisHeap;
+                            }
                             hitTrisCap = hitTrisCap * 2u;
-                            hitTrisHeap.resize(hitTrisCap);
-                            hitTrisB = hitTrisHeap.data();
+                            hitTrisHeapPtr->resize(hitTrisCap);
+                            hitTrisB = hitTrisHeapPtr->data();
                         }
                         hitTrisB[hitTrisCount++] = static_cast<uint32_t>(t);
                     }
@@ -684,6 +705,7 @@ namespace
             const uint8_t numSectorsB = colBBytes[0x36u];
             if (numSectorsB < 2u)
             {
+                Vu0RoundGuard vuRound;
                 appendTriRange(0, static_cast<int32_t>(numTrisB));
             }
             else
@@ -692,6 +714,7 @@ namespace
                                                    static_cast<uint64_t>(numSectorsB) * 0x30u, false);
                 if (!secPtr)
                     return false;
+                Vu0RoundGuard vuRound;
                 for (uint32_t s = 0; s < numSectorsB; ++s)
                 {
                     const uint8_t *sp = secPtr + s * 0x30u;
@@ -751,8 +774,8 @@ namespace
         {
             if (!outSpherePtr)
                 return false;
-            const uint32_t idxA = hitSphA[si];
-            const Vec4 &sA = xformedSphA[idxA];
+            const uint32_t idxA = hitSphAPtr[si];
+            const Vec4 &sA = xformedSphAPtr[idxA];
             const uint8_t surfA = spheresAPtr[idxA * 0x20u + 0x10u];
             const uint8_t pieceA = spheresAPtr[idxA * 0x20u + 0x11u];
 
@@ -762,7 +785,7 @@ namespace
 
             for (uint32_t bi = 0; bi < hitSphBCount; ++bi)
             {
-                if (sphereVsSphere(sA, spheresBPtr + static_cast<uint32_t>(hitSphB[bi]) * 0x20u, curPt, bestDistSq))
+                if (sphereVsSphere(sA, spheresBPtr + static_cast<uint32_t>(hitSphBPtr[bi]) * 0x20u, curPt, bestDistSq))
                 {
                     curPt[0x30u] = surfA;
                     curPt[0x31u] = pieceA;
@@ -780,7 +803,7 @@ namespace
             }
             if (hitTrisCount != 0u)
             {
-                const __m128 sAVec = _mm_load_ps(&sA.x);
+                const __m128 sAVec = _mm_loadu_ps(&sA.x);
                 struct TriHit
                 {
                     __m128 pos, norm;
@@ -788,7 +811,7 @@ namespace
                     uint8_t surf;
                 };
                 TriHit triHitsStack[32];
-                std::vector<TriHit> triHitsHeap;
+                const TriHit *triHits = triHitsStack;
                 uint32_t nTriHits = 0u;
                 {
                     Vu0RoundGuard vuRound;
@@ -809,15 +832,19 @@ namespace
                                 triHitsStack[nTriHits++] = h;
                             else
                             {
-                                if (triHitsHeap.empty())
+                                static thread_local std::vector<TriHit> triHitsHeap;
+                                if (triHits == triHitsStack)
+                                {
                                     triHitsHeap.assign(triHitsStack, triHitsStack + 32u);
+                                    triHits = triHitsHeap.data();
+                                }
                                 triHitsHeap.push_back(h);
+                                triHits = triHitsHeap.data();
                                 ++nTriHits;
                             }
                         }
                     }
                 }
-                const TriHit *triHits = triHitsHeap.empty() ? triHitsStack : triHitsHeap.data();
                 for (uint32_t hi = 0; hi < nTriHits; ++hi)
                 {
                     const TriHit &h = triHits[hi];
@@ -881,7 +908,7 @@ namespace
 
                 for (uint32_t bi = 0; bi < hitSphBCount; ++bi)
                 {
-                    if (lineVsSphere(p0, p1, spheresBPtr + static_cast<uint32_t>(hitSphB[bi]) * 0x20u, outPt, bestT))
+                    if (lineVsSphere(p0, p1, spheresBPtr + static_cast<uint32_t>(hitSphBPtr[bi]) * 0x20u, outPt, bestT))
                         lineHit = true;
                 }
                 for (uint32_t bi = 0; bi < hitBoxesBCount; ++bi)

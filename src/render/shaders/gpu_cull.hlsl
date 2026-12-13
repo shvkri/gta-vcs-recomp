@@ -51,7 +51,7 @@ cbuffer CullParams : register(b0, space0)
     float4 screenParams;      // xy: targetW/H (PS2 coords), z: pixelCentreOffset, w: draw cb padding unused
     float4 hizDims;           // x: hizW, y: hizH, z: maxMip, w: depthBias
     uint4  counts;            // x: candCount, y: retryCapacity, z: flags (bit0=hiZ, bit1=bypassHist, bit2=freeze, bit3=singlePassHiZ), w: bucketCount
-    uint4  bucketArgBase[2];  // up to 8 buckets: starting slot in gIndirectArgs & gVisibleChunkIds
+    uint4  bucketArgBase[4];  // up to 16 buckets: starting slot in gIndirectArgs & gVisibleChunkIds
 };
 
 Texture2D<float> gHiZTex : register(t0, space0);
@@ -71,12 +71,12 @@ RWStructuredBuffer<uint> gAuxRwBuf : register(u3, space0);
 
 uint getBucketBase(uint b)
 {
-    return (b < 4u) ? bucketArgBase[0][b] : bucketArgBase[1][b - 4u];
+    return bucketArgBase[b >> 2u][b & 3u];
 }
 
 void emitIndirectDraw(GpuCullCandidate cand, GpuChunkMeta cm)
 {
-    const uint b = min(cand.bucketId, 7u);
+    const uint b = min(cand.bucketId, 15u);
     uint localSlot = 0u;
     InterlockedAdd(gBucketCounts[b], 1u, localSlot);
     const uint outSlot = getBucketBase(b) + localSlot;
@@ -158,12 +158,29 @@ void evalChunkScreenBounds(GpuChunkMeta cm, GpuWorldConstants wc,
 
 bool isOccludedHiZ(float2 uvMin, float2 uvMax, float zNear)
 {
-    const float2 rectPx = max((uvMax - uvMin) * hizDims.xy, float2(1.0, 1.0));
-    const float mip = clamp(ceil(log2(max(rectPx.x, rectPx.y))), 0.0, hizDims.z);
-    const float d00 = gHiZTex.SampleLevel(gPointSampler, float2(uvMin.x, uvMin.y), mip);
-    const float d10 = gHiZTex.SampleLevel(gPointSampler, float2(uvMax.x, uvMin.y), mip);
-    const float d01 = gHiZTex.SampleLevel(gPointSampler, float2(uvMin.x, uvMax.y), mip);
-    const float d11 = gHiZTex.SampleLevel(gPointSampler, float2(uvMax.x, uvMax.y), mip);
+    const uint2 baseDims = max(uint2(hizDims.xy), uint2(1u, 1u));
+    const float2 rectPx = max((uvMax - uvMin) * float2(baseDims), float2(1.0, 1.0));
+    const uint maxMip = uint(hizDims.z);
+    uint mipU = min(uint(max(ceil(log2(max(rectPx.x, rectPx.y))), 0.0)), maxMip);
+    const int2 maxBase = int2(baseDims) - 1;
+    const uint2 pMin = uint2(clamp(int2(floor(uvMin * float2(baseDims))), int2(0, 0), maxBase));
+    const uint2 pMax = uint2(clamp(int2(floor(uvMax * float2(baseDims))), int2(0, 0), maxBase));
+    int2 maxMipCoord = int2(max(baseDims >> uint2(mipU, mipU), uint2(1u, 1u))) - 1;
+    int2 tMin = min(int2(pMin >> uint2(mipU, mipU)), maxMipCoord);
+    int2 tMax = min(int2(pMax >> uint2(mipU, mipU)), maxMipCoord);
+    // Floor-halved non-PoT mips shrink earlier texels' normalized UV span and accumulate tail rows
+    // into the final texel; integer Load + a single-step span guard prevents UV-space bleed.
+    if ((tMax.x - tMin.x > 1 || tMax.y - tMin.y > 1) && mipU < maxMip)
+    {
+        ++mipU;
+        maxMipCoord = int2(max(baseDims >> uint2(mipU, mipU), uint2(1u, 1u))) - 1;
+        tMin = min(int2(pMin >> uint2(mipU, mipU)), maxMipCoord);
+        tMax = min(int2(pMax >> uint2(mipU, mipU)), maxMipCoord);
+    }
+    const float d00 = gHiZTex.Load(int3(tMin.x, tMin.y, int(mipU)));
+    const float d10 = gHiZTex.Load(int3(tMax.x, tMin.y, int(mipU)));
+    const float d01 = gHiZTex.Load(int3(tMin.x, tMax.y, int(mipU)));
+    const float d11 = gHiZTex.Load(int3(tMax.x, tMax.y, int(mipU)));
     const float hizMin = min(min(d00, d10), min(d01, d11));
     return (zNear + hizDims.w) < hizMin;
 }

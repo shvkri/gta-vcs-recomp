@@ -40,6 +40,8 @@ public:
     // holding the newest displayed picture (alpha = 1, row 0 at the top; owned by the renderer, valid until the next
     // call) and its size; false until a first frame has been displayed.
     virtual bool executeAndGetDisplay(rhi::Device &device, rhi::Texture *&texture, uint32_t &width, uint32_t &height) = 0;
+    // Wait up to `maxWaitUs` microseconds for the GS stage to queue a display frame when the queue is currently empty.
+    virtual bool waitQueuedFrame(uint32_t maxWaitUs) { (void)maxWaitUs; return false; }
     // [gta-recomp] Whether the displayed frames draw 3D (depth-tested or native draws), with some hysteresis: frames that
     // are only 2D (loading screens, menus) are presented at 4:3 in widescreen.
     virtual bool showing3d() const = 0;
@@ -133,6 +135,8 @@ int64_t gsHwShownInputNs();
 // [gta-recomp] How long a frame takes from its input snapshot to ready for the window (game, render worker, GS stage):
 // the 95th percentile of recent frames, 0 before any (the frame lead, docs/PERFORMANCE.md 19). Any thread.
 int64_t gsHwFrameBuildNs();
+// [gta-recomp] Wait up to `maxWaitUs` microseconds for the active HW backend to queue a frame (main thread).
+bool gsHwWaitQueuedFrame(uint32_t maxWaitUs);
 // [gta-recomp] Native frame (GSHwOptions::nativeFrame): the size the picture's own targets are drawn at - the window's
 // letterboxed area for 3D frames' aspect. 0 = the integer scale. Any thread.
 void gsHwSetFrameSize(uint32_t width, uint32_t height);

@@ -7,6 +7,7 @@
 #include "render/texture_replacements.h" // [gta-recomp]
 #include "runtime/ps2_chain_observer.h" // [gta-recomp]
 #include <cstring>
+#include <cstdlib>
 #include "runtime/ps2_host_std.h"
 
 enum VIFCmd : uint8_t
@@ -93,7 +94,15 @@ namespace
                 nreg = 16u;
 
             uint64_t payloadBytes = 0u;
-            if (flg == 0u) // PACKED
+            static const bool strictNloop0 = [] {
+                const char *e = std::getenv("PS2X_GIF_NLOOP0_LEGACY");
+                return !(e && e[0] == '1');
+            }();
+            if (strictNloop0 && nloop == 0u) // [gta-recomp] [sa] Per GIF spec, NLOOP=0 has 0 payload qwords regardless of FLG.
+            {
+                payloadBytes = 0u;
+            }
+            else if (flg == 0u) // PACKED
             {
                 payloadBytes = static_cast<uint64_t>(nloop) * nreg * 16ull;
             }

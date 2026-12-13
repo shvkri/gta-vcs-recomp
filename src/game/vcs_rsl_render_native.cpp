@@ -1,6 +1,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include "game/vcs_rsl_render_native.h"
+#include "game/vcs_collision_native.h"
 #include "game/vcs_memory.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <mutex>
 #include <vector>
 
@@ -107,8 +109,17 @@ namespace
     struct Vu0RoundGuard
     {
         uint32_t saved;
-        Vu0RoundGuard() noexcept : saved(_mm_getcsr()) { _mm_setcsr((saved & ~0x6000u) | 0x6000u); }
-        ~Vu0RoundGuard() noexcept { _mm_setcsr(saved); }
+        bool changed;
+        Vu0RoundGuard() noexcept : saved(_mm_getcsr()), changed((saved & 0x6000u) != 0x6000u)
+        {
+            if (changed)
+                _mm_setcsr((saved & ~0x6000u) | 0x6000u);
+        }
+        ~Vu0RoundGuard() noexcept
+        {
+            if (changed)
+                _mm_setcsr(saved);
+        }
         Vu0RoundGuard(const Vu0RoundGuard &) = delete;
         Vu0RoundGuard &operator=(const Vu0RoundGuard &) = delete;
     };
@@ -433,11 +444,11 @@ namespace
     // Exact match for FUN_003F9E50.
     inline void identityMtx(uint8_t *rdram, uint32_t dstAddr) noexcept
     {
-        std::memset(rdram + (dstAddr & kRamMask), 0, 64u);
-        wrF32(rdram, dstAddr + 0x00u, 1.0f);
-        wrF32(rdram, dstAddr + 0x14u, 1.0f);
-        wrF32(rdram, dstAddr + 0x28u, 1.0f);
-        wrF32(rdram, dstAddr + 0x3Cu, 1.0f);
+        float *dst = reinterpret_cast<float *>(rdram + (dstAddr & kRamMask));
+        _mm_storeu_ps(dst + 0, _mm_setr_ps(1.0f, 0.0f, 0.0f, 0.0f));
+        _mm_storeu_ps(dst + 4, _mm_setr_ps(0.0f, 1.0f, 0.0f, 0.0f));
+        _mm_storeu_ps(dst + 8, _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f));
+        _mm_storeu_ps(dst + 12, _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f));
     }
 
     // Exact match for FUN_002F7008.
@@ -1062,6 +1073,34 @@ namespace
     // Frustum planes & clip tests
     // -------------------------------------------------------------------------
 
+    inline bool fastVu0ClipEnabled() noexcept
+    {
+        static const bool on = [] {
+            const char *f = std::getenv("VCS_FAST_VU0_CLIP");
+            const char *n = std::getenv("PS2X_VU0_NATIVE");
+            const char *v = std::getenv("PS2X_VU0_VERIFY");
+            return !(f && f[0] == '0') && !(n && n[0] == '0') && !(v && *v && v[0] != '0');
+        }();
+        return on;
+    }
+
+    inline bool fastVu0ClipReady(PS2Runtime *runtime) noexcept
+    {
+        if (!fastVu0ClipEnabled() || !runtime)
+            return false;
+        static thread_local const PS2Runtime *s_rt = nullptr;
+        static thread_local uint64_t s_gen = ~0ull;
+        static thread_local bool s_match = false;
+        const uint64_t gen = runtime->memory().getVU0CodeGeneration();
+        if (runtime != s_rt || gen != s_gen)
+        {
+            s_rt = runtime;
+            s_gen = gen;
+            s_match = vcs::vu0clip::codeMatches(runtime->memory().getVU0Code());
+        }
+        return s_match;
+    }
+
     inline void invokeVu0Prog(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t vuProg) noexcept
     {
         const uint32_t targetByteAddr = (vuProg & 0x1FFu) << 3;
@@ -1075,6 +1114,12 @@ namespace
         const uint32_t cam = rd32(rdram, kCamProgStructPtr);
         if (!validRam(cam, 0x10u))
             return false;
+
+        const bool useFast = fastVu0ClipReady(runtime);
+        uint8_t *const vu0Data = useFast ? runtime->memory().getVU0Data() : nullptr;
+        const uint32_t progBase = rd32(rdram, cam + 8u);
+        const uint32_t offBase = rd32(rdram, cam + 0x0Cu);
+        const uint16_t vi15 = static_cast<uint16_t>(ctx->vi[15]);
 
         if (rd32(rdram, kCamDirtyFlags) & 1u)
         {
@@ -1175,19 +1220,41 @@ namespace
             wr32(rdram, kFrustumPlanes + 0x14u, 0u);
             wr32(rdram, kFrustumPlanes + 0x10u, 0u);
 
-            const uint32_t progBase = rd32(rdram, cam + 8u);
-            const uint32_t offBase = rd32(rdram, cam + 0x0Cu);
             const uint32_t prog = ((0x002D2410u - offBase) >> 3) + progBase;
-            for (uint32_t i = 0u; i < 12u; ++i)
-                ctx->vu0_vf[1u + i] = _mm_castsi128_ps(READ128((kFrustumPlanes + (i << 4)) & ~0xFu));
-            invokeVu0Prog(rdram, ctx, runtime, prog);
+            const uint32_t byteAddr = (prog & 0x1FFu) << 3;
+            if (vu0Data && byteAddr == 0x0E30u)
+            {
+                for (uint32_t i = 0u; i < 12u; ++i)
+                {
+                    const __m128 v = _mm_castsi128_ps(READ128((kFrustumPlanes + (i << 4)) & ~0xFu));
+                    const uint32_t dstOff = ((static_cast<uint32_t>(vi15) + i) * 16u) & (PS2_VU0_DATA_SIZE - 1u);
+                    _mm_storeu_ps(reinterpret_cast<float *>(vu0Data + dstOff), v);
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0u; i < 12u; ++i)
+                    ctx->vu0_vf[1u + i] = _mm_castsi128_ps(READ128((kFrustumPlanes + (i << 4)) & ~0xFu));
+                invokeVu0Prog(rdram, ctx, runtime, prog);
+            }
             camDirtyOr(rdram, 6u);
         }
 
-        auto mul4 = [&](uint32_t immAddr, uint32_t srcMat) {
-            const uint32_t progBase = rd32(rdram, cam + 8u);
-            const uint32_t offBase = rd32(rdram, cam + 0x0Cu);
+        auto mul4 = [&](uint32_t immAddr, uint32_t srcMat, uint32_t expectedByteAddr, int16_t from, int16_t to) {
             const uint32_t prog = ((immAddr - offBase) >> 3) + progBase;
+            const uint32_t byteAddr = (prog & 0x1FFu) << 3;
+            if (vu0Data && byteAddr == expectedByteAddr)
+            {
+                const __m128 vfIn[4] = {
+                    _mm_castsi128_ps(READ128((srcMat + 0u) & ~0xFu)),
+                    _mm_castsi128_ps(READ128((srcMat + 16u) & ~0xFu)),
+                    _mm_castsi128_ps(READ128((srcMat + 32u) & ~0xFu)),
+                    _mm_castsi128_ps(READ128((srcMat + 48u) & ~0xFu)),
+                };
+                Vu0RoundGuard vuRound;
+                vcs::vu0clip::matrixTimes3Fast(vu0Data, PS2_VU0_DATA_SIZE, vi15, from, to, vfIn);
+                return;
+            }
             for (uint32_t i = 0u; i < 4u; ++i)
                 ctx->vu0_vf[1u + i] = _mm_castsi128_ps(READ128((srcMat + (i << 4)) & ~0xFu));
             invokeVu0Prog(rdram, ctx, runtime, prog);
@@ -1195,11 +1262,11 @@ namespace
 
         if (rd32(rdram, kCamDirtyFlags) & 2u)
         {
-            mul4(0x002D2478u, kViewMatrix);
+            mul4(0x002D2478u, kViewMatrix, 0x0E98u, 0, 12);
             camDirtyOr(rdram, 4u);
         }
         if (rd32(rdram, kCamDirtyFlags) & 4u)
-            mul4(0x002D2498u, kModelMatrix);
+            mul4(0x002D2498u, kModelMatrix, 0x0EB8u, 12, 24);
 
         wr32(rdram, kCamDirtyFlags, 0u);
         return true;
@@ -1213,6 +1280,8 @@ namespace
             return false;
 
         ctx->vi[15] = 0xDCu;
+        const bool useFast = fastVu0ClipReady(runtime);
+        Vu0RoundGuard vuRound; // hold VU0 RZ mode once across buildClipPlanesImpl + boxClip/sphereClip
         if (rd32(rdram, kCamDirtyFlags) != 0u)
         {
             if (!buildClipPlanesImpl(rdram, ctx, runtime))
@@ -1224,6 +1293,7 @@ namespace
         const uint32_t progBase = rd32(rdram, cam + 8u);
         const uint32_t offBase = rd32(rdram, cam + 0x0Cu);
         const uint32_t prog = ((imm - offBase) >> 3) + progBase;
+        const uint32_t byteAddr = (prog & 0x1FFu) << 3;
 
         uint32_t vi1 = 0u, vi2 = 0u;
         if (isBox)
@@ -1240,6 +1310,12 @@ namespace
                 vi1 = rd32(rdram, spAddr);
                 vi2 = rd32(rdram, spAddr + 4u);
             }
+            else if (useFast && byteAddr == 0x0CF8u)
+            {
+                const __m128 bmin = _mm_castsi128_ps(READ128((geomAddr + 0u) & ~0xFu));
+                const __m128 bmax = _mm_castsi128_ps(READ128((geomAddr + 16u) & ~0xFu));
+                vcs::vu0clip::boxClipFast(runtime->memory().getVU0Data(), PS2_VU0_DATA_SIZE, 0xDCu, bmin, bmax, vi1, vi2);
+            }
             else
             {
                 ctx->vu0_vf[1] = _mm_castsi128_ps(READ128((geomAddr + 0u) & ~0xFu));
@@ -1251,10 +1327,18 @@ namespace
         }
         else
         {
-            ctx->vu0_vf[1] = _mm_castsi128_ps(READ128(geomAddr & ~0xFu));
-            invokeVu0Prog(rdram, ctx, runtime, prog);
-            vi1 = static_cast<uint32_t>(ctx->vi[1]) >> 4;
-            vi2 = static_cast<uint32_t>(ctx->vi[2]) >> 4;
+            if (useFast && byteAddr == 0x0C10u)
+            {
+                const __m128 sph = _mm_castsi128_ps(READ128(geomAddr & ~0xFu));
+                vcs::vu0clip::sphereClipFast(runtime->memory().getVU0Data(), PS2_VU0_DATA_SIZE, 0xDCu, sph, vi1, vi2);
+            }
+            else
+            {
+                ctx->vu0_vf[1] = _mm_castsi128_ps(READ128(geomAddr & ~0xFu));
+                invokeVu0Prog(rdram, ctx, runtime, prog);
+                vi1 = static_cast<uint32_t>(ctx->vi[1]) >> 4;
+                vi2 = static_cast<uint32_t>(ctx->vi[2]) >> 4;
+            }
         }
 
         const uint32_t hi = vi2 & 0xFFFu;
@@ -1898,45 +1982,54 @@ namespace
 
         const uint32_t stripCount = rd32(rdram, geom + 0x30u) >> 20;
         const uint32_t matArray = rd32(rdram, geom + 0x0Cu);
-
-        // Pass 1: opaque strips (!(matType & 2)); preserves FUN_0039E828's double draw when env != 0.
-        for (uint32_t i = 0u; i < stripCount; ++i)
+        if (rd32(rdram, kForceShadowPass) == 0u)
         {
-            const uint32_t strip = geomData + 0x40u + i * 0x30u;
-            const uint32_t mat = rd32(rdram, matArray + (static_cast<uint32_t>(rdU16(rdram, strip + 0x22u)) << 2));
-            if (rd32(rdram, kForceShadowPass) != 0u || (matGetType(rdram, mat) & 2u) != 0u)
-                continue;
-            const uint32_t texPtr = rd32(rdram, mat);
-            const uint32_t raster = (texPtr != 0u) ? rd32(rdram, texPtr) : 0u;
-            if (!submitStrip(rdram, ctx, runtime, strip, mat, pktBase, 0x0039E974u, 0x0039E988u))
-                return false;
-            if (raster != 0u)
+            // Pass 1: opaque strips (!(matType & 2)); preserves FUN_0039E828's double draw when env != 0.
+            bool anyAlpha = false;
+            for (uint32_t i = 0u; i < stripCount; ++i)
             {
-                if (!invokeDrawModelHook(rdram, ctx, runtime, pktBase + rd32(rdram, strip + 0x1Cu), 0x0039E9A4u))
-                    return false;
-            }
-        }
-
-        // Pass 2: alpha strips (matType & 2).
-        bool alphaInit = false;
-        for (uint32_t i = 0u; i < stripCount; ++i)
-        {
-            const uint32_t strip = geomData + 0x40u + i * 0x30u;
-            const uint32_t mat = rd32(rdram, matArray + (static_cast<uint32_t>(rdU16(rdram, strip + 0x22u)) << 2));
-            if (rd32(rdram, kForceShadowPass) != 0u || (matGetType(rdram, mat) & 2u) == 0u)
-                continue;
-            if (!alphaInit)
-            {
-                const uint32_t rState = rd32(rdram, kRenderStatePtr);
-                if (rd32(rdram, rState + 0x20u) == 0u)
+                const uint32_t strip = geomData + 0x40u + i * 0x30u;
+                const uint32_t mat = rd32(rdram, matArray + (static_cast<uint32_t>(rdU16(rdram, strip + 0x22u)) << 2));
+                if ((matGetType(rdram, mat) & 2u) != 0u)
                 {
-                    alphaInit = true;
-                    setFrameCtx(rdram, rd32(rdram, ps + 0x18u));
+                    anyAlpha = true;
+                    continue;
+                }
+                const uint32_t texPtr = rd32(rdram, mat);
+                const uint32_t raster = (texPtr != 0u) ? rd32(rdram, texPtr) : 0u;
+                if (!submitStrip(rdram, ctx, runtime, strip, mat, pktBase, 0x0039E974u, 0x0039E988u))
+                    return false;
+                if (raster != 0u)
+                {
+                    if (!invokeDrawModelHook(rdram, ctx, runtime, pktBase + rd32(rdram, strip + 0x1Cu), 0x0039E9A4u))
+                        return false;
                 }
             }
-            matSetAlpha(rdram, rd32(rdram, ps + 0x1Cu), computeAlphaByte(rdram, mat));
-            if (!submitStrip(rdram, ctx, runtime, strip, mat, pktBase, 0x0039EB80u, 0x0039EBA4u))
-                return false;
+
+            if (anyAlpha)
+            {
+                // Pass 2: alpha strips (matType & 2).
+                bool alphaInit = false;
+                for (uint32_t i = 0u; i < stripCount; ++i)
+                {
+                    const uint32_t strip = geomData + 0x40u + i * 0x30u;
+                    const uint32_t mat = rd32(rdram, matArray + (static_cast<uint32_t>(rdU16(rdram, strip + 0x22u)) << 2));
+                    if ((matGetType(rdram, mat) & 2u) == 0u)
+                        continue;
+                    if (!alphaInit)
+                    {
+                        const uint32_t rState = rd32(rdram, kRenderStatePtr);
+                        if (rd32(rdram, rState + 0x20u) == 0u)
+                        {
+                            alphaInit = true;
+                            setFrameCtx(rdram, rd32(rdram, ps + 0x18u));
+                        }
+                    }
+                    matSetAlpha(rdram, rd32(rdram, ps + 0x1Cu), computeAlphaByte(rdram, mat));
+                    if (!submitStrip(rdram, ctx, runtime, strip, mat, pktBase, 0x0039EB80u, 0x0039EBA4u))
+                        return false;
+                }
+            }
         }
 
         setAlphaTestBit(rdram, 1u);
@@ -3817,8 +3910,21 @@ namespace
             g_hooks[kH_VuSphereClip].orig(rdram, ctx, runtime);
             return;
         }
-        ctx->vu0_vf[1] = _mm_castsi128_ps(READ128(a1 & ~0xFu));
-        invokeVu0Prog(rdram, ctx, runtime, GPR_U32(ctx, 4));
+        const uint32_t prog = GPR_U32(ctx, 4);
+        const __m128 sph = _mm_castsi128_ps(READ128(a1 & ~0xFu));
+        if (fastVu0ClipReady(runtime) && ((prog & 0x1FFu) << 3) == 0x0C10u)
+        {
+            Vu0RoundGuard vuRound;
+            uint32_t vi1 = 0u, vi2 = 0u;
+            vcs::vu0clip::sphereClipFast(runtime->memory().getVU0Data(), PS2_VU0_DATA_SIZE,
+                                         static_cast<uint16_t>(ctx->vi[15]), sph, vi1, vi2);
+            wr32(rdram, a2, vi1);
+            wr32(rdram, a3, vi2);
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        ctx->vu0_vf[1] = sph;
+        invokeVu0Prog(rdram, ctx, runtime, prog);
         wr32(rdram, a2, static_cast<uint32_t>(ctx->vi[1]) >> 4);
         wr32(rdram, a3, static_cast<uint32_t>(ctx->vi[2]) >> 4);
         ctx->pc = GPR_U32(ctx, 31);
@@ -3833,9 +3939,23 @@ namespace
             g_hooks[kH_VuBoxClip].orig(rdram, ctx, runtime);
             return;
         }
-        ctx->vu0_vf[1] = _mm_castsi128_ps(READ128(a1 & ~0xFu));
-        ctx->vu0_vf[2] = _mm_castsi128_ps(READ128((a1 + 16u) & ~0xFu));
-        invokeVu0Prog(rdram, ctx, runtime, GPR_U32(ctx, 4));
+        const uint32_t prog = GPR_U32(ctx, 4);
+        const __m128 bmin = _mm_castsi128_ps(READ128(a1 & ~0xFu));
+        const __m128 bmax = _mm_castsi128_ps(READ128((a1 + 16u) & ~0xFu));
+        if (fastVu0ClipReady(runtime) && ((prog & 0x1FFu) << 3) == 0x0CF8u)
+        {
+            Vu0RoundGuard vuRound;
+            uint32_t vi1 = 0u, vi2 = 0u;
+            vcs::vu0clip::boxClipFast(runtime->memory().getVU0Data(), PS2_VU0_DATA_SIZE,
+                                      static_cast<uint16_t>(ctx->vi[15]), bmin, bmax, vi1, vi2);
+            wr32(rdram, a2, vi1);
+            wr32(rdram, a3, vi2);
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        ctx->vu0_vf[1] = bmin;
+        ctx->vu0_vf[2] = bmax;
+        invokeVu0Prog(rdram, ctx, runtime, prog);
         wr32(rdram, a2, static_cast<uint32_t>(ctx->vi[1]) >> 4);
         wr32(rdram, a3, static_cast<uint32_t>(ctx->vi[2]) >> 4);
         ctx->pc = GPR_U32(ctx, 31);
@@ -3850,9 +3970,23 @@ namespace
             g_hooks[kH_VuStore12].orig(rdram, ctx, runtime);
             return;
         }
+        const uint32_t prog = GPR_U32(ctx, 4);
+        if (fastVu0ClipReady(runtime) && ((prog & 0x1FFu) << 3) == 0x0E30u)
+        {
+            uint8_t *const vu0Data = runtime->memory().getVU0Data();
+            const uint16_t vi15 = static_cast<uint16_t>(ctx->vi[15]);
+            for (uint32_t i = 0u; i < 12u; ++i)
+            {
+                const __m128 v = _mm_castsi128_ps(READ128((a1 + (i << 4)) & ~0xFu));
+                const uint32_t dstOff = ((static_cast<uint32_t>(vi15) + i) * 16u) & (PS2_VU0_DATA_SIZE - 1u);
+                _mm_storeu_ps(reinterpret_cast<float *>(vu0Data + dstOff), v);
+            }
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
         for (uint32_t i = 0u; i < 12u; ++i)
             ctx->vu0_vf[1u + i] = _mm_castsi128_ps(READ128((a1 + (i << 4)) & ~0xFu));
-        invokeVu0Prog(rdram, ctx, runtime, GPR_U32(ctx, 4));
+        invokeVu0Prog(rdram, ctx, runtime, prog);
         ctx->pc = GPR_U32(ctx, 31);
     }
 
@@ -3865,9 +3999,27 @@ namespace
             g_hooks[kH_VuMul4].orig(rdram, ctx, runtime);
             return;
         }
+        const uint32_t prog = GPR_U32(ctx, 4);
+        const uint32_t byteAddr = (prog & 0x1FFu) << 3;
+        if (fastVu0ClipReady(runtime) && (byteAddr == 0x0E98u || byteAddr == 0x0EB8u))
+        {
+            const __m128 vfIn[4] = {
+                _mm_castsi128_ps(READ128((a1 + 0u) & ~0xFu)),
+                _mm_castsi128_ps(READ128((a1 + 16u) & ~0xFu)),
+                _mm_castsi128_ps(READ128((a1 + 32u) & ~0xFu)),
+                _mm_castsi128_ps(READ128((a1 + 48u) & ~0xFu)),
+            };
+            Vu0RoundGuard vuRound;
+            const int16_t from = (byteAddr == 0x0E98u) ? 0 : 12;
+            const int16_t to = (byteAddr == 0x0E98u) ? 12 : 24;
+            vcs::vu0clip::matrixTimes3Fast(runtime->memory().getVU0Data(), PS2_VU0_DATA_SIZE,
+                                           static_cast<uint16_t>(ctx->vi[15]), from, to, vfIn);
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
         for (uint32_t i = 0u; i < 4u; ++i)
             ctx->vu0_vf[1u + i] = _mm_castsi128_ps(READ128((a1 + (i << 4)) & ~0xFu));
-        invokeVu0Prog(rdram, ctx, runtime, GPR_U32(ctx, 4));
+        invokeVu0Prog(rdram, ctx, runtime, prog);
         ctx->pc = GPR_U32(ctx, 31);
     }
 

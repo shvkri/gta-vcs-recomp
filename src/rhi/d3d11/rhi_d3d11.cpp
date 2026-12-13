@@ -204,6 +204,7 @@ namespace rhi
             case BlendFactor::InvSrc1Alpha: return D3D11_BLEND_INV_SRC1_ALPHA;
             case BlendFactor::Constant: return D3D11_BLEND_BLEND_FACTOR;
             case BlendFactor::InvConstant: return D3D11_BLEND_INV_BLEND_FACTOR;
+            case BlendFactor::DstColor: return D3D11_BLEND_DEST_COLOR;
             }
             return D3D11_BLEND_ONE;
         }

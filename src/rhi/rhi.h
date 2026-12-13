@@ -173,6 +173,7 @@ namespace rhi
         InvSrc1Alpha,
         Constant,     // the pass's blend constant
         InvConstant,
+        DstColor,     // the destination colour as the source factor (Cd*(1+C))
     };
 
     enum class BlendOp : uint8_t
@@ -377,6 +378,8 @@ namespace rhi
         virtual std::unique_ptr<Texture> createTextureLevels(const TextureDesc &desc, const void *const *levels, uint32_t levelCount) = 0;
         // Whether block-compressed textures can be made (D3D11: always, feature level 11; Vulkan: textureCompressionBC).
         virtual bool blockCompression() const { return true; }
+        // Whether BlendFactor::Src1Alpha / InvSrc1Alpha may be used (dual-source blending).
+        virtual bool dualSourceBlend() const { return true; }
         // The card's own memory in bytes (DXGI's dedicated video memory; Vulkan's device-local heaps), 0 when unknown:
         // what the texture packs' cache is sized by (render/texture_replacements.h).
         virtual uint64_t videoMemory() const { return 0; }

@@ -24,8 +24,9 @@ void ps2SetPresentOnGameFrames(bool on);
 // called by the frame lead, before the host frame that is to show it (none may be on their way then). `paced`: the host
 // frames sleep to a cap - a backlog's tick starts nothing, so the next one starts in time again; otherwise (the GPU or
 // the CPU sets the pace) the frame waiting keeps the GPU fed, and the tick goes when it is taken.
-void ps2HostTick(bool lead = false, bool paced = false);
+bool ps2HostTick(bool lead = false, bool paced = false);
 void ps2NoteFramesTaken(uint32_t frames);
+void ps2SetFramesQueued(uint32_t queued);
 bool ps2WaitHostTick();
 void ps2SetHostPacedFrames(bool on);
 

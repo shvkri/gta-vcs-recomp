@@ -1130,7 +1130,15 @@ void VU1Interpreter::progressXgkick()
                 nreg = 16u;
 
             uint64_t tagBytes = 16u;
-            if (format == 0u)
+            static const bool strictNloop0 = [] {
+                const char *e = std::getenv("PS2X_GIF_NLOOP0_LEGACY");
+                return !(e && e[0] == '1');
+            }();
+            if (strictNloop0 && nloop == 0u)
+            {
+                // [gta-recomp] [sa] Per GIF spec, NLOOP=0 has 0 payload qwords regardless of FLG/NREG (e.g. residual EOP tag).
+            }
+            else if (format == 0u)
                 tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
             else if (format == 1u)
                 tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;

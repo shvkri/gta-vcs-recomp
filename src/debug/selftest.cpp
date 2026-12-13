@@ -5,6 +5,8 @@
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "ps2_syscalls.h"
+#include "runtime/ee_scheduler.h"
 #include <ps2_recompiled_functions.h>
 
 #include <bit>
@@ -67,7 +69,7 @@ namespace vcs
                 q.w[i / 2] = (q.w[i / 2] & ~(0xFFFFu << s)) | (uint32_t(h) << s);
             };
 
-            const char *names[] = {"PADDUH", "PSUBUH", "PABSW", "PABSH", "PSLLVW", "PSRLVW", "PSRAVW"};
+            const char *names[] = {"PADDUH", "PSUBUH", "PABSW", "PABSH", "PSLLVW", "PSRLVW", "PSRAVW", "PEXEW"};
             auto model = [&](int op, const Q &rs, const Q &rt) {
                 Q r{};
                 switch (op)
@@ -97,6 +99,12 @@ namespace vcs
                         setHalf(r, i, static_cast<uint16_t>(a > 0x7FFF ? 0x7FFF : a));
                     }
                     break;
+                case 7:
+                    r.w[0] = rt.w[2];
+                    r.w[1] = rt.w[1];
+                    r.w[2] = rt.w[0];
+                    r.w[3] = rt.w[3];
+                    break;
                 default:
                     for (int i = 0; i < 2; ++i)
                     {
@@ -121,7 +129,8 @@ namespace vcs
                 case 3: return fromVec(PS2_PABSH(t));
                 case 4: return fromVec(PS2_PSLLVW(t, s));
                 case 5: return fromVec(PS2_PSRLVW(t, s));
-                default: return fromVec(PS2_PSRAVW(t, s));
+                case 6: return fromVec(PS2_PSRAVW(t, s));
+                default: return fromVec(PS2_PEXEW(t));
                 }
             };
 
@@ -134,7 +143,10 @@ namespace vcs
                 const uint32_t r = static_cast<uint32_t>(seed >> 32);
                 return (r & 3) == 0 ? edges[(r >> 8) % (sizeof(edges) / sizeof(edges[0]))] : r;
             };
-            std::vector<std::pair<Q, Q>> inputs{{Q{{1, 0, 4, 0}}, Q{{0x40000000u, 0, 1, 0}}}};
+            std::vector<std::pair<Q, Q>> inputs{
+                {Q{{1, 0, 4, 0}}, Q{{0x40000000u, 0, 1, 0}}},
+                {Q{{0, 0, 0, 0}}, Q{{0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u}}},
+            };
             while (inputs.size() < 64)
             {
                 Q rs, rt;
@@ -145,7 +157,7 @@ namespace vcs
                 inputs.push_back({rs, rt});
             }
             int failures = 0;
-            for (int op = 0; op < 7; ++op)
+            for (int op = 0; op < 8; ++op)
             {
                 int bad = 0;
                 for (const auto &[rs, rt] : inputs)
@@ -904,7 +916,7 @@ namespace vcs
         int checkWorldArenaBindless(rhi::Device &dev, rhi::Backend bk)
         {
             const render::GsShaders &sh = render::gsShaders(bk);
-            if (!sh.worldArenaVS.data || !sh.worldArenaPS[0][0].data)
+            if (!sh.worldArenaVS.data || !sh.worldArenaPS[0][0][0].data)
             {
                 std::fprintf(stderr, "[selftest] FAIL gpu world-arena-bindless (%s) stage=shaders\n", rhi::backendName(bk));
                 return 1;
@@ -968,7 +980,7 @@ namespace vcs
 
             rhi::PipelineDesc pd{};
             pd.vertex = sh.worldArenaVS;
-            pd.pixel = sh.worldArenaPS[0][0];
+            pd.pixel = sh.worldArenaPS[0][0][0];
             pd.attributes = {
                 {"POSITION", 0, rhi::VertexFormat::Float3, 0u, 0u, false},
                 {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12u, 0u, false},
@@ -1069,13 +1081,14 @@ namespace vcs
         {
             const auto &sh = render::gsShaders(bk);
             if (!sh.hizMip0CS.data || !sh.hizDownsampleCS.data || !sh.gpuCullPass1CS.data || !sh.quadVS.data ||
-                !sh.fillDepthPS.data || !sh.worldArenaVS.data || !sh.worldArenaPS[0][0].data)
+                !sh.fillDepthPS.data || !sh.worldArenaVS.data || !sh.worldArenaPS[0][0][0].data)
             {
                 std::fprintf(stderr, "[selftest] FAIL gpu hiz (%s) stage=shaders\n", rhi::backendName(bk));
                 return 1;
             }
             auto csMip0 = dev.createComputePipeline({sh.hizMip0CS, "selftest hiz mip0"});
             auto csDown = dev.createComputePipeline({sh.hizDownsampleCS, "selftest hiz down"});
+            auto csTail = sh.hizTailCS.data ? dev.createComputePipeline({sh.hizTailCS, "selftest hiz tail"}) : nullptr;
             auto csCull = dev.createComputePipeline({sh.gpuCullPass1CS, "selftest hiz cull"});
 
             rhi::PipelineDesc depthFd{};
@@ -1091,7 +1104,7 @@ namespace vcs
 
             rhi::PipelineDesc arenaPd{};
             arenaPd.vertex = sh.worldArenaVS;
-            arenaPd.pixel = sh.worldArenaPS[0][0];
+            arenaPd.pixel = sh.worldArenaPS[0][0][0];
             arenaPd.attributes = {
                 {"POSITION", 0, rhi::VertexFormat::Float3, 0, 0, false},
                 {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12, 0, false},
@@ -1153,7 +1166,7 @@ namespace vcs
             auto candBuf = dev.createBuffer({sizeof(cand), rhi::BufferUsage::Storage, false, "st hiz cands", sizeof(cand)}, &cand);
             auto roDummy = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "st hiz rodummy", 4u});
             auto argsBuf = dev.createBuffer({sizeof(render::GpuDrawIndexedArgs), rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st hiz args", sizeof(render::GpuDrawIndexedArgs)});
-            auto cntBuf = dev.createBuffer({16u, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st hiz cnt", 4u});
+            auto cntBuf = dev.createBuffer({64u, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st hiz cnt", 4u});
             auto visIdsBuf = dev.createBuffer({16u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "st hiz vids", 4u});
             auto rwDummy = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "st hiz rwdummy", 4u});
 
@@ -1255,9 +1268,131 @@ namespace vcs
 
             const bool oddEdgeOk = runCase(13.0f / 15.0f * 2.0f - 1.0f, 1.0f - 9.0f / 11.0f * 2.0f, true);
             const bool fullCovOk = runCase(1.0f, -1.0f, false);
-            const bool ok = oddEdgeOk && fullCovOk;
-            std::fprintf(stderr, "[selftest] %s gpu hiz (%s): oddEdge=%d fullCov=%d\n", ok ? "ok  " : "FAIL",
-                         rhi::backendName(bk), int(oddEdgeOk), int(fullCovOk));
+            bool oddShiftOk = false;
+            {
+                // Verify cs_hiz_tail (30x22 -> 15x11 -> 7x5 -> 3x2 -> 1x1, rem=4) + integer Load vs floor-mip UV drift:
+                // With [0..24] occluded (0.90) and [24..30] clear (0.25), mip 2 width is 7 where texels 0..5 cover [0..23]
+                // (80%) and texel 6 covers [24..29]. A 1.55x4 box at x=[24.05..25.60] (uv [0.802..0.853]) maps to mip 2
+                // where normalized UV sampling (< 6/7 = 0.857) wrongly reads texel 5 and culls it.
+                constexpr uint32_t TW = 30u, TH = 22u;
+                const uint32_t tmips = render::calcMipLevels(TW, TH);
+                auto tDepth = dev.createTexture({TW, TH, rhi::Format::D32F, rhi::UsageDepth | rhi::UsageSampled, "st hizt depth", 1, 1});
+                auto tHiz = dev.createTexture({TW, TH, rhi::Format::R32F, rhi::UsageSampled | rhi::UsageStorage, "st hizt r32f", 1, tmips});
+                auto tRt = dev.createTexture({TW, TH, rhi::Format::RGBA8, rhi::UsageRenderTarget | rhi::UsageSampled, "st hizt out", 1, 1});
+                const ArenaV tVerts[4] = {
+                    {24.05f, 8.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                    {25.60f, 8.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                    {24.05f, 12.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                    {25.60f, 12.0f, 0.5f, 0, 0, 1, 0x8000FF00u, 0},
+                };
+                auto tVb = dev.createBuffer({sizeof(tVerts), rhi::BufferUsage::Vertex, false, "st hizt vb"}, tVerts);
+                render::GpuChunkMeta tMeta{};
+                tMeta.aabbMin[0] = 24.05f; tMeta.aabbMin[1] = 8.0f; tMeta.aabbMin[2] = 0.5f;
+                tMeta.aabbMax[0] = 25.60f; tMeta.aabbMax[1] = 12.0f; tMeta.aabbMax[2] = 0.5f;
+                tMeta.indexCount = 6u;
+                auto tMetaBuf = dev.createBuffer({sizeof(tMeta), rhi::BufferUsage::Storage, false, "st hizt meta", sizeof(tMeta)}, &tMeta);
+                if (tDepth && tHiz && tRt && tVb && tMetaBuf && tmips == 5u)
+                {
+                    rhi::PassDesc dp{};
+                    dp.color = tRt.get(); dp.depth = tDepth.get();
+                    dp.clearColor = true; dp.clearDepth = true; dp.clearDepthValue = 0.25f;
+                    dp.name = "st hizt depth";
+                    dev.beginPass(dp);
+                    QuadConsts qc{{-1.0f, 1.0f, 24.0f / float(TW) * 2.0f - 1.0f, -1.0f}, {0, 0, 1, 1}, {0, 0, 0, 0}, {0.9f, 0, 0, 0}};
+                    dev.updateBuffer(*quadCb, &qc, sizeof(qc));
+                    dev.setPipeline(*pDepthFill);
+                    dev.setConstants(0u, *quadCb);
+                    dev.draw(4u, 0u);
+                    dev.endPass();
+
+                    dev.setStorageTexture(1u, nullptr, 0u, true);
+                    dev.setStorageTexture(0u, tDepth.get(), ~0u, true);
+                    dev.setStorageTexture(0u, tHiz.get(), 0u, false);
+                    render::GpuHiZParams thp0{TW, TH, TW, TH};
+                    dev.updateBuffer(*hizCb, &thp0, sizeof(thp0));
+                    dev.setComputePipeline(csMip0.get());
+                    dev.setComputeConstants(0u, hizCb.get());
+                    dev.dispatch((TW + 7u) / 8u, (TH + 7u) / 8u, 1u);
+                    dev.uavBarrier(nullptr, tHiz.get());
+
+                    uint32_t mw = TW, mh = TH;
+                    for (uint32_t m = 0u; m + 1u < tmips; ++m)
+                    {
+                        const uint32_t rem = tmips - 1u - m;
+                        if (csTail && mw <= 31u && mh <= 31u && rem >= 2u && rem <= 4u)
+                        {
+                            render::GpuHiZParams thpTail{mw, mh, rem, 0u};
+                            dev.updateBuffer(*hizCb, &thpTail, sizeof(thpTail));
+                            dev.setStorageTexture(0u, tHiz.get(), m, true);
+                            for (uint32_t k = 0u; k < 4u; ++k)
+                                dev.setStorageTexture(k, k < rem ? tHiz.get() : nullptr, k < rem ? m + 1u + k : 0u, false);
+                            dev.setComputePipeline(csTail.get());
+                            dev.setComputeConstants(0u, hizCb.get());
+                            dev.dispatch(1u, 1u, 1u);
+                            dev.uavBarrier(nullptr, tHiz.get());
+                            break;
+                        }
+                        const uint32_t nw = std::max(1u, mw >> 1u), nh = std::max(1u, mh >> 1u);
+                        render::GpuHiZParams dhp{mw, mh, nw, nh};
+                        dev.updateBuffer(*hizCb, &dhp, sizeof(dhp));
+                        dev.setStorageTexture(0u, tHiz.get(), m, true);
+                        dev.setStorageTexture(0u, tHiz.get(), m + 1u, false);
+                        dev.setComputePipeline(csDown.get());
+                        dev.setComputeConstants(0u, hizCb.get());
+                        dev.dispatch((nw + 7u) / 8u, (nh + 7u) / 8u, 1u);
+                        dev.uavBarrier(nullptr, tHiz.get());
+                        mw = nw; mh = nh;
+                    }
+                    for (uint32_t k = 0u; k < 4u; ++k)
+                        dev.setStorageTexture(k, nullptr, 0u, false);
+
+                    dev.updateBufferRegion(*cntBuf, 0u, &zeroUint, sizeof(zeroUint));
+                    render::GpuCullParams cp{};
+                    cp.screenParams[0] = float(TW); cp.screenParams[1] = float(TH);
+                    cp.hizDims[0] = float(TW); cp.hizDims[1] = float(TH);
+                    cp.hizDims[2] = float(tmips - 1u); cp.hizDims[3] = 1e-4f;
+                    cp.counts[0] = 1u; cp.counts[1] = 1u; cp.counts[2] = 1u | 8u; cp.counts[3] = 1u;
+                    dev.updateBuffer(*cullCb, &cp, sizeof(cp));
+                    dev.setComputePipeline(csCull.get());
+                    dev.setComputeConstants(0u, cullCb.get());
+                    dev.setStorageTexture(0u, tHiz.get(), ~0u, true);
+                    dev.setStorageBuffer(0u, tMetaBuf.get(), true);
+                    dev.setStorageBuffer(1u, constBuf.get(), true);
+                    dev.setStorageBuffer(2u, candBuf.get(), true);
+                    dev.setStorageBuffer(3u, roDummy.get(), true);
+                    dev.setStorageBuffer(0u, argsBuf.get(), false);
+                    dev.setStorageBuffer(1u, cntBuf.get(), false);
+                    dev.setStorageBuffer(2u, visIdsBuf.get(), false);
+                    dev.setStorageBuffer(3u, rwDummy.get(), false);
+                    dev.dispatch(1u, 1u, 1u);
+                    dev.uavBarrier(argsBuf.get());
+                    dev.uavBarrier(cntBuf.get());
+                    dev.uavBarrier(visIdsBuf.get());
+
+                    float tDrawData[96]{};
+                    tDrawData[0] = float(TW); tDrawData[1] = float(TH);
+                    dev.updateBuffer(*drawCb, tDrawData, sizeof(tDrawData));
+                    rhi::PassDesc drawPass{};
+                    drawPass.color = tRt.get(); drawPass.clearColor = true; drawPass.name = "st hizt draw";
+                    dev.beginPass(drawPass);
+                    dev.setPipeline(*pArena);
+                    dev.setConstants(0u, *drawCb);
+                    dev.setGraphicsStorageBuffer(0u, tMetaBuf.get());
+                    dev.setGraphicsStorageBuffer(1u, constBuf.get());
+                    dev.setVertexBufferSlot(0u, tVb.get(), 0u, 32u);
+                    dev.setVertexBufferSlot(1u, visIdsBuf.get(), 0u, 4u);
+                    dev.setIndexBuffer(*ib, true);
+                    dev.drawIndexedIndirectCount(*argsBuf, 0u, *cntBuf, 0u, 1u, sizeof(render::GpuDrawIndexedArgs));
+                    dev.endPass();
+
+                    std::vector<uint8_t> tpx(TW * TH * 4u, 0u);
+                    if (dev.readTexture(*tRt, 0u, 0u, TW, TH, tpx.data(), TW * 4u))
+                        oddShiftOk = tpx[(10u * TW + 24u) * 4u + 1u] > 200u;
+                }
+            }
+            const bool ok = oddEdgeOk && fullCovOk && oddShiftOk;
+            std::fprintf(stderr, "[selftest] %s gpu hiz (%s): oddEdge=%d fullCov=%d oddShift=%d\n", ok ? "ok  " : "FAIL",
+                         rhi::backendName(bk), int(oddEdgeOk), int(fullCovOk), int(oddShiftOk));
             return ok ? 0 : 1;
         }
 
@@ -1268,7 +1403,7 @@ namespace vcs
         {
             const auto &sh = render::gsShaders(bk);
             if (!sh.hizMip0CS.data || !sh.hizDownsampleCS.data || !sh.gpuCullPass1CS.data || !sh.gpuCullPass2CS.data ||
-                !sh.gpuUpdateVisCS.data || !sh.worldArenaVS.data || !sh.worldArenaPS[0][0].data)
+                !sh.gpuUpdateVisCS.data || !sh.worldArenaVS.data || !sh.worldArenaPS[0][0][0].data)
             {
                 std::fprintf(stderr, "[selftest] FAIL gpu cull (%s) stage=shaders\n", rhi::backendName(bk));
                 return 1;
@@ -1281,7 +1416,7 @@ namespace vcs
 
             rhi::PipelineDesc arenaPd{};
             arenaPd.vertex = sh.worldArenaVS;
-            arenaPd.pixel = sh.worldArenaPS[0][0];
+            arenaPd.pixel = sh.worldArenaPS[0][0][0];
             arenaPd.attributes = {
                 {"POSITION", 0, rhi::VertexFormat::Float3, 0, 0, false},
                 {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12, 0, false},
@@ -1365,7 +1500,7 @@ namespace vcs
             auto visBuf = dev.createBuffer({sizeof(initVis), rhi::BufferUsage::Storage, false, "st cull vis", 4u}, initVis);
             auto retryBuf = dev.createBuffer({64u, rhi::BufferUsage::Storage, false, "st cull retry", 4u});
             auto argsBuf = dev.createBuffer({16u * sizeof(render::GpuDrawIndexedArgs), rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cull args", sizeof(render::GpuDrawIndexedArgs)});
-            auto cntBuf = dev.createBuffer({32u, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cull cnt", 4u});
+            auto cntBuf = dev.createBuffer({64u, rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect, false, "st cull cnt", 4u});
             auto visIdsBuf = dev.createBuffer({64u, rhi::BufferUsage::Vertex | rhi::BufferUsage::Storage, false, "st cull vids", 4u});
             auto drawCb = dev.createBuffer({384u, rhi::BufferUsage::Constant, true, "st cull dcb"});
             auto cullCb = dev.createBuffer({sizeof(render::GpuCullParams), rhi::BufferUsage::Constant, true, "st cull ccb"});
@@ -1523,6 +1658,41 @@ namespace vcs
                          int(f1PromotedOk));
             return ok ? 0 : 1;
         }
+
+        int checkSetupThread(PS2Runtime &runtime)
+        {
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            auto runCase = [&](uint32_t gp, uint32_t stackArg, uint32_t sizeArg, uint32_t wantSp, uint32_t wantInitialStack,
+                               const char *label) -> int {
+                R5900Context ctxStorage{};
+                R5900Context *ctx = &ctxStorage;
+                ctx->pc = 0x00100000u;
+                SET_GPR_U32(ctx, 29, PS2_GUEST_RAM_SIZE - 0x10u);
+                SET_GPR_U32(ctx, 4, gp);
+                SET_GPR_U32(ctx, 5, stackArg);
+                SET_GPR_U32(ctx, 6, sizeArg);
+                runtime.eeScheduler().reset(rdram, *ctx);
+                ps2_syscalls::SetupThread(rdram, ctx, &runtime);
+                const uint32_t gotSp = GPR_U32(ctx, 2);
+                const GuestThread *th = runtime.eeScheduler().thread(runtime.eeScheduler().currentThreadId());
+                const bool ok = th != nullptr && gotSp == wantSp && th->stack == wantInitialStack &&
+                                th->stackSize == (static_cast<int32_t>(sizeArg) > 0 ? sizeArg : 0u) && th->gp == gp;
+                std::fprintf(stderr,
+                             "[selftest] %s SetupThread (%s): sp=0x%08x (want 0x%08x) init=0x%08x (want 0x%08x)\n",
+                             ok ? "ok  " : "FAIL", label, gotSp, wantSp, th ? th->stack : 0u, wantInitialStack);
+                return ok ? 0 : 1;
+            };
+
+            int failures = 0;
+            failures += runCase(0x0036A7F0u, 0xFFFFFFFFu, 0x4000u, PS2_GUEST_RAM_SIZE & ~0xFu,
+                                (PS2_GUEST_RAM_SIZE - 0x4000u) & ~0xFu, "auto-stack 16KB");
+            failures += runCase(0x0036A7F0u, 0xFFFFFFFFu, 0x4004u, PS2_GUEST_RAM_SIZE & ~0xFu,
+                                (PS2_GUEST_RAM_SIZE - 0x4004u) & ~0xFu, "auto-stack unaligned");
+            failures += runCase(0x0036A7F0u, 0xFFFFFFFFu, PS2_GUEST_RAM_SIZE, PS2_GUEST_RAM_SIZE & ~0xFu,
+                                PS2_GUEST_RAM_SIZE & ~0xFu, "auto-stack >= guest RAM");
+            failures += runCase(0x0036A7F0u, 0x01000000u, 0x8000u, 0x01008000u, 0x01000000u, "explicit stack");
+            return failures;
+        }
     }
 
     bool runSelfTest(PS2Runtime &runtime)
@@ -1614,6 +1784,7 @@ namespace vcs
             }
         }
         failures += checkMmi();
+        failures += checkSetupThread(runtime);
         failures += checkFpu(runtime);
         failures += checkGpuComputeIndirect();
         std::fprintf(stderr, "[selftest] %d failure(s)\n", failures);

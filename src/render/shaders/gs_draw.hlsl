@@ -75,7 +75,7 @@ VSOut vs_main(VSIn i)
 {
     VSOut o;
     const float2 p = (i.pos.xy + rtOrigin.z) / targetRtFix.xy;
-    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, i.pos.z, 1.0);
+    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, saturate(i.pos.z + filterDest.w), 1.0);
     o.stq = i.stq;
     o.col = i.col;
     o.colFlat = i.col;
@@ -575,7 +575,7 @@ float4 sampleTex(PsDrawParams p, float2 uv)
 struct PSOut
 {
     float4 color : SV_Target0;
-#if DUAL_SOURCE
+#if DUAL_SOURCE == 1
     float4 blend : SV_Target1;
 #endif
 #if SHADER_DEPTH
@@ -634,11 +634,16 @@ PSOut shadePixel(VSOut i, PsDrawParams p)
     float3 rgb = c.rgb;
     if (p.blendCPremul.y == 1) rgb *= cf;
     else if (p.blendCPremul.y == 2) rgb *= (1.0 + cf);
+    else if (p.blendCPremul.y == 3) rgb = cf * 255.0; // [sa] Cd*(1+C) with source factor DstColor
+    else if (p.blendCPremul.y == 4) rgb *= cf / (1.0 + cf); // [sa] (Cd-Cs)*C + Cd first pass (VCS_DARKEN_EXACT>=2)
+    else if (p.blendCPremul.y == 5) rgb = cf * 2.0 * rgb; // [sa] VCS_GRAIN_BLEND=4
     o.color = float4(rgb / 255.0, c.a / 255.0);
     if (g_gatherMismatch)
         o.color = float4(1.0, 0.0, 1.0, 1.0);
-#if DUAL_SOURCE
+#if DUAL_SOURCE == 1
     o.blend = min(cf, 1.0).xxxx;
+#elif DUAL_SOURCE == 2
+    o.color.a = min(cf, 1.0);
 #endif
     return o;
 }
@@ -667,7 +672,6 @@ PSOut ps_main(VSOut i)
 #if BINDLESS_WORLD
 PSOut ps_world_arena(VSOut i)
 {
-    const GpuChunkMeta cm = gChunkMeta[i.chunkId];
     const GpuWorldConstants wc = gChunkConsts[i.chunkId];
     PsDrawParams p;
     p.tmeTfxTccFst = wc.tmeTfxTccFst;
@@ -681,8 +685,14 @@ PSOut ps_world_arena(VSOut i)
     p.rtFix = wc.texScaleFilter.w;
     p.filterDestZ = wc.texScaleFilter.z;
     p.fogColorRgb = wc.fogColor.rgb;
+#if SAMPLE_MODE == 1
+    p.texSlot = 0u;
+    p.samplerSlot = 0u;
+#else
+    const GpuChunkMeta cm = gChunkMeta[i.chunkId];
     p.texSlot = cm.texSlot;
     p.samplerSlot = cm.samplerSlot;
+#endif
     return shadePixel(i, p);
 }
 #endif

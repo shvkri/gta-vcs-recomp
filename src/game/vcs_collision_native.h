@@ -20,3 +20,14 @@ namespace vcs::col
     bool vuSegmentTriangleHit(const __m128 &segStart, const __m128 &segEnd, const int16_t *v0, const int16_t *v1,
                               const int16_t *v2, const int16_t *norm4, __m128 &outPos, __m128 &outNorm, float &outT);
 }
+
+namespace vcs::vu0clip
+{
+    bool codeMatches(const uint8_t *vu0Code) noexcept;
+    void matrixTimes3Fast(uint8_t *vu0Data, uint32_t vu0DataSize, uint16_t vi15, int16_t from, int16_t to,
+                          const __m128 vfIn[4]) noexcept;
+    void boxClipFast(const uint8_t *vu0Data, uint32_t vu0DataSize, uint16_t vi15, const __m128 &boxMin,
+                     const __m128 &boxMax, uint32_t &outVi1, uint32_t &outVi2) noexcept;
+    void sphereClipFast(const uint8_t *vu0Data, uint32_t vu0DataSize, uint16_t vi15, const __m128 &sphere,
+                        uint32_t &outVi1, uint32_t &outVi2) noexcept;
+}

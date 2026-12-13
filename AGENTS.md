@@ -49,7 +49,7 @@ choices).
 |---|---|
 | `src/main.cpp` | Launcher: ISO, settings registration, runtime start |
 | `src/game/` | Game-specific code: overrides / hooks (`vcs_overrides.cpp`), native draw HLE (`vcs_hle_world.cpp`), display and the night Moon's gate / Hor+ size (`vcs_display.cpp`, `VCS_MOON_FIX`), the trainer (`vcs_trainer.cpp`), frame timing (`vcs_framerate.cpp`, per-frame mission meters `vcs_script_timing.cpp`, particles `vcs_particle_timing.cpp`, lightning / clouds / shake / other effects `vcs_effects_timing.cpp`, vehicle physics `vcs_physics_timing.cpp`), the animation's node loop on worker threads (`vcs_anim.cpp`), native C++ ports of hot game systems on `exp/native-cxx` (CRenderer / culling `vcs_renderer_native.cpp`, sector reach `VCS_SECTOR_EXTEND`, RSL/RW submission `vcs_rsl_render_native.cpp`, collision `vcs_collision_native.cpp`, VU0 maths `vcs_vu0_native.cpp`; docs/NATIVE_CXX_REWRITE.md), the player's controls (`vcs_input.cpp`; free aim `vcs_aim.cpp`; the pause menu's keys and mouse `vcs_frontend.cpp`), the game's music / effects levels as settings (`vcs_volume.cpp`), button prompts by device (`vcs_prompts.cpp`, its glyphs `vcs_glyph_art.cpp`), traffic / pedestrian density and draw distance (`vcs_world_detail.cpp`), the NPC drive-by's fire rate (`vcs_driveby.cpp`), mission scripts stuck above 30 fps and peds hidden by cutscenes still drawn (`vcs_script_fixes.cpp`, `VCS_CUTSCENE_VISIBILITY_FIX`) |
-| `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`), the RHI (backends `d3d11/`, `vulkan/`, `null/`; only they see a graphics API), SDL3 platform layer |
+| `src/render/`, `src/rhi/`, `src/platform/` | Presenter + shaders (HLSL; DXBC by fxc, SPIR-V by `tools/hlsl_spirv.py`), GPU-driven world culling (`gpu_cull.hlsl`, `hiz_downsample.hlsl` in `src/render/shaders/`; docs/NATIVE_CXX_REWRITE.md), the RHI (backends `d3d12/`, `d3d11/`, `vulkan/`, `null/`; only they see a graphics API), SDL3 platform layer |
 | `src/sound/` | Sony's libsd on the host (the native sound driver in `src/game/vcs_sound.cpp` drives the SPU2 through it) |
 | `src/settings/`, `src/ui/` | Settings registry + vcs.ini, the in-game settings menu (F2), the trainer menu (F5) |
 | `src/mods/` | The mod loader: `modloader/` folders as mods (Mod Loader's `modloader.ini`), F2 > Mods, live switches (docs/MODS.md) |
@@ -341,3 +341,12 @@ This project uses [Caliber](https://github.com/caliber-ai-org/ai-setup) to keep 
 Configs update automatically before each commit via `caliber refresh`.
 If the pre-commit hook is not set up, read `.agents/skills/setup-caliber/SKILL.md` and follow the setup instructions.
 <!-- /caliber:managed:sync -->
+
+<!-- caliber:managed:model-config -->
+## Model Configuration
+
+Recommended default: `claude-sonnet-4-6` with high effort (stronger reasoning; higher cost and latency than smaller models).
+Smaller/faster models trade quality for speed and cost — pick what fits the task.
+Pin your choice (`/model` in Claude Code, or `CALIBER_MODEL` when using Caliber with an API provider) so upstream default changes do not silently change behavior.
+
+<!-- /caliber:managed:model-config -->

@@ -102,7 +102,7 @@ namespace vcs::world_hd
                                        g_flush = nullptr, g_draw = nullptr, g_sector = nullptr, g_levelLoad = nullptr;
         constexpr uint32_t kSectorDraw = 0x00240ED8u; // FUN_00240ED8(level, record)
         constexpr uint32_t kPacketBuffer = 0x00520F90u; // the frame's packet buffer (FUN_00476770: its use)
-        std::atomic<uint32_t> g_sectorCalls{0}, g_sectorSkips{0}, g_bufferPeak{0};
+        uint32_t g_sectorCalls = 0, g_sectorSkips = 0, g_bufferPeak = 0;
         double g_costUs = 0.0, g_costPeakUs = 0.0;
         uint64_t g_costPeakFrame = 0;
         struct Cost // adds its scope's time to the frame's
@@ -407,7 +407,7 @@ namespace vcs::world_hd
         double g_lateQuietUntil = 0.0; // after a jump of the camera (teleport, campose)
         std::array<uint8_t, 0x8000> g_lateWhy{};   // g_oscWhy at the last build that left it out
         std::array<uint32_t, 0x8000> g_lateEntry{};
-        std::atomic<uint32_t> g_fadeDraws{0};
+        uint32_t g_fadeDraws = 0;
         const bool g_drawDiff = std::getenv("VCS_HD_DRAWDIFF") != nullptr; // (below: drawDiffFrame)
         uint32_t g_dropLogged = 0;
 
@@ -1990,7 +1990,8 @@ namespace vcs::world_hd
         void update()
         {
             ++g_frame;
-            g_stats.fading = g_fadeDraws.exchange(0, std::memory_order_relaxed);
+            g_stats.fading = g_fadeDraws;
+            g_fadeDraws = 0;
             drawDiffFrame();
             if (!g_arenaReady)
             {
@@ -2228,10 +2229,11 @@ namespace vcs::world_hd
             return "OUR FREED MEMORY";
         }
 
-        bool drawableNow(uint32_t record, bool ours)
+        bool drawableNow(uint32_t record, int8_t knownOurs = -1)
         {
             const uint32_t table = rd32(g_info);
-            const uint32_t gid = rd16(record + 2u);
+            const uint32_t rawWord = rd32(record);
+            const uint32_t gid = rawWord >> 16;
             if (gid == 0 || gid >= kMaxGid)
                 return true;
             const uint32_t geometry = rd32(table + gid * 0xCu);
@@ -2256,10 +2258,11 @@ namespace vcs::world_hd
             }
             if (!why)
                 return true;
+            const bool ours = knownOurs >= 0 ? (knownOurs != 0) : fromBuiltList(record);
             if (g_refused++ < 60)
                 std::fprintf(stderr, "[hdworld] %s record %u (gid %u) bad: %s gid %u entry 0x%08x (%s) packet 0x%08x owner 0x%08x "
                              "(ours 0x%08x, game 0x%08x)\n",
-                             ours ? "built-list" : "GAME-list", rd16(record) & 0x7FFFu, gid, why, bad, value, whereIs(value),
+                             ours ? "built-list" : "GAME-list", rawWord & 0x7FFFu, gid, why, bad, value, whereIs(value),
                              rd32(table + bad * 0xCu + 4u), rd32(table + bad * 0xCu + 8u),
                              g_registered.count(bad) ? g_registered[bad] : 0u, g_game.count(bad) ? g_game[bad] : 0u);
             return !ours; // ours not drawn; the game's own drawn as it would be (logged: is it ours that broke it?)
@@ -2417,36 +2420,49 @@ namespace vcs::world_hd
         PS2_GUEST_CC void sectorHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             g_ram = rdram;
-            if (g_pktDebug && valid(getRegU32(ctx, 5), kRecord))
-                checkCalls(getRegU32(ctx, 5));
-            if (g_drawCheck && valid(getRegU32(ctx, 5), kRecord))
-                drawCheck(getRegU32(ctx, 5), getRegU32(ctx, 31));
-            if (g_drawDiff && valid(getRegU32(ctx, 5), kRecord))
-                noteDrawn(getRegU32(ctx, 5), "draw");
-            const uint32_t used = bufferUsed();
-            g_sectorCalls.fetch_add(1, std::memory_order_relaxed);
-            if (vcs::memory::packetSpace(g_ram, kPacketBuffer) < 0x12C00u)
-                g_sectorSkips.fetch_add(1, std::memory_order_relaxed);
-            if (used > g_bufferPeak.load(std::memory_order_relaxed))
-                g_bufferPeak.store(used, std::memory_order_relaxed);
             const uint32_t record = getRegU32(ctx, 5);
+            const uint32_t ra = getRegU32(ctx, 31);
+            const bool validRec = valid(record, kRecord);
+            if (validRec)
+            {
+                if (g_pktDebug)
+                    checkCalls(record);
+                if (g_drawCheck)
+                    drawCheck(record, ra);
+                if (g_drawDiff)
+                    noteDrawn(record, "draw");
+            }
+            const uint32_t used = bufferUsed();
+            ++g_sectorCalls;
+            const uint32_t half = vcs::memory::packetHalfBytes(kPacketBuffer);
+            const uint32_t space = used < half ? (half - used) : 0u;
+            if (space < 0x12C00u)
+                ++g_sectorSkips;
+            if (used > g_bufferPeak)
+                g_bufferPeak = used;
             // (not while a cell is forced - interiors, cutscenes: nothing of ours is installed, and the forced slot's copies
             // are not among the ones gatherGame knows - every record of the shop's list was reported in shakedown.py)
-            if (!g_cells.empty() && valid(record, kRecord) && (rd32(g_level + 0x260u) == 0 || fromBuiltList(record)) &&
-                !drawableNow(record, fromBuiltList(record)))
+            if (!g_cells.empty() && validRec)
             {
-                ctx->pc = getRegU32(ctx, 31); // not drawn (FUN_00240ED8 returns nothing)
-                return;
+                const int8_t knownOurs = rd32(g_level + 0x260u) == 0 ? int8_t(-1) : (fromBuiltList(record) ? int8_t(1) : int8_t(0));
+                if (knownOurs != 0 && !drawableNow(record, knownOurs))
+                {
+                    ctx->pc = ra; // not drawn (FUN_00240ED8 returns nothing)
+                    return;
+                }
             }
-            if (g_glow && valid(record, kRecord) && g_fades[rd16(record) & 0x7FFFu].kind == kGlow)
+            const uint16_t sectorId = validRec ? (rd16(record) & 0x7FFFu) : 0u;
+            const uint8_t fadeKind = validRec ? g_fades[sectorId].kind : uint8_t(kNoFade);
+            if (g_glow && validRec && fadeKind == kGlow)
             {
                 // (VCS_HD_GLOW: where the glowing low-detail sectors are drawn from, every ~5 s)
                 static std::map<uint64_t, uint32_t> seen;
                 static auto at = std::chrono::steady_clock::now();
-                ++seen[uint64_t(getRegU32(ctx, 31)) << 8 | uint32_t(bucketOf(record) & 0xFF)];
+                const int bkt = bucketOf(record) & 0xFF;
+                ++seen[uint64_t(ra) << 8 | uint32_t(bkt)];
                 static const int watch = std::getenv("VCS_HD_GLOWID") ? std::atoi(std::getenv("VCS_HD_GLOWID")) : -1;
-                if (int(rd16(record) & 0x7FFFu) == watch)
-                    ++seen[uint64_t(0xFF0000u | (getRegU32(ctx, 31) & 0xFFFFu)) << 8 | uint32_t(bucketOf(record) & 0xFF)];
+                if (int(sectorId) == watch)
+                    ++seen[uint64_t(0xFF0000u | (ra & 0xFFFFu)) << 8 | uint32_t(bkt)];
                 if (std::chrono::steady_clock::now() - at > std::chrono::seconds(5))
                 {
                     at = std::chrono::steady_clock::now();
@@ -2459,26 +2475,25 @@ namespace vcs::world_hd
             }
             // a fading sector of ours, outside the game's own cross-fade: into the translucent list with its alpha
             // (drawn there, sorted far to near, through this function again from another caller)
-            if (kFadeSeconds > 0.0 && valid(record, kRecord) && g_fades[rd16(record) & 0x7FFFu].kind != kNoFade &&
-                (getRegU32(ctx, 31) == kMainWalkReturn ||
-                 (getRegU32(ctx, 31) == kLodWalkReturn && g_fades[rd16(record) & 0x7FFFu].kind == kGlow)))
+            if (kFadeSeconds > 0.0 && validRec && fadeKind != kNoFade &&
+                (ra == kMainWalkReturn || (ra == kLodWalkReturn && fadeKind == kGlow)))
             {
-                const bool glow = g_fades[rd16(record) & 0x7FFFu].kind == kGlow;
-                const double a = glow ? double(kGlowAlpha) / 255.0 : opacity(rd16(record), seconds());
+                const bool glow = fadeKind == kGlow;
+                const double a = glow ? double(kGlowAlpha) / 255.0 : opacity(sectorId, seconds());
                 const int k = a < 1.0 ? bucketOf(record) : -1;
                 if (k >= 0)
                 {
                     if (a < 0.04)
                     {
-                        ctx->pc = getRegU32(ctx, 31); // not yet / no more
+                        ctx->pc = ra; // not yet / no more
                         return;
                     }
-                    g_fadeDraws.fetch_add(1, std::memory_order_relaxed);
+                    ++g_fadeDraws;
                     if (g_drawDiff && g_dropLogged < 200000u)
                     {
                         ++g_dropLogged;
                         std::fprintf(stderr, "[hdworld-fade] frame %llu: redirect id %u alpha %.2f bucket %d\n", (unsigned long long)g_frame,
-                                     rd16(record) & 0x7FFFu, a, k);
+                                     sectorId, a, k);
                     }
                     SET_GPR_U32(ctx, 6, uint32_t(k));
                     SET_GPR_U32(ctx, 7, glow ? kGlowAlpha : std::min(uint32_t(a * 255.0), kFadeAlphaMax));
@@ -2546,9 +2561,12 @@ namespace vcs::world_hd
             {
                 std::lock_guard<std::recursive_mutex> lock(g_mutex);
                 g_ram = rdram;
-                g_stats.sectors = g_sectorCalls.exchange(0);
-                g_stats.skipped = g_sectorSkips.exchange(0);
-                g_stats.bufferPeak = g_bufferPeak.exchange(0);
+                g_stats.sectors = g_sectorCalls;
+                g_sectorCalls = 0;
+                g_stats.skipped = g_sectorSkips;
+                g_sectorSkips = 0;
+                g_stats.bufferPeak = g_bufferPeak;
+                g_bufferPeak = 0;
                 g_stats.costUs = uint32_t(g_costUs);
                 if (g_costUs > g_costPeakUs || g_frame > g_costPeakFrame + 600u)
                 {

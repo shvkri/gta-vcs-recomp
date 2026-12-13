@@ -52,8 +52,10 @@ namespace
 
     void setSseRounding(int mode)
     {
+        const unsigned cur = _mm_getcsr();
         const unsigned bits = mode == FE_DOWNWARD ? 1u : mode == FE_UPWARD ? 2u : mode == FE_TOWARDZERO ? 3u : 0u;
-        _mm_setcsr((_mm_getcsr() & ~0x6000u) | (bits << 13));
+        if (((cur >> 13) & 3u) != bits)
+            _mm_setcsr((cur & ~0x6000u) | (bits << 13));
     }
 
     struct Vec4
@@ -2109,7 +2111,17 @@ namespace
 
     // vcs_hle_world.h: the RSL world replay's mesh hint / capture for the next world packet (this thread)
     thread_local const vcs::hleworld::WorldMesh *t_meshHint = nullptr;
+    thread_local vcs::hleworld::ReplayFallbackFn t_meshFallback = nullptr;
+    thread_local void *t_meshFallbackCtx = nullptr;
     thread_local vcs::hleworld::WorldMesh *t_meshCapture = nullptr;
+
+    void flushMeshFallback()
+    {
+        if (t_meshFallback)
+            t_meshFallback(t_meshFallbackCtx);
+        t_meshFallback = nullptr;
+        t_meshFallbackCtx = nullptr;
+    }
 
     bool drawNative(const ps2hle::MscalContext &c)
     {
@@ -2192,6 +2204,7 @@ namespace
         }();
         if (clipped && clipperRef)
         {
+            flushMeshFallback();
             // the VU's clipper in C++ (vcs_vu_clipper.cpp, checked bit-exact with PS2X_HLE_VERIFY): its GIF packets go to
             // the GS as the VU's XGKICKs would (PATH1); PS2X_HLE_CLIPPER=0 runs the VU1 instead
             static const bool cppClipper = !(std::getenv("PS2X_HLE_CLIPPER") && *std::getenv("PS2X_HLE_CLIPPER") == '0');
@@ -2229,6 +2242,7 @@ namespace
         }
         else
         {
+            flushMeshFallback();
             uint64_t key = 0xCBF29CE484222325ull ^ count;
             key = hashQwords(vu, posBase, count, key);
             key = hashQwords(vu, uvBase, count, key);
@@ -2963,14 +2977,12 @@ namespace
                 ++g_nativeEnv.fallback;
                 return false;
             }
-            const int rounding = sseRounding();
             setSseRounding(g_callerRounding);
             gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
             gsSetCurrentGifPath(1u);
             for (const auto &k : kicks)
                 sendKick(k);
             gsSetCurrentGifPath(3u);
-            setSseRounding(rounding);
             ++g_nativeEnv.clipped;
             return true;
         }
@@ -2993,14 +3005,12 @@ namespace
             const int32_t variant = 698; // what drawNativeRigid leaves at 52.z for an unclipped packet (the VU's own write)
             std::memcpy(vu + 52u * 16u + 8u, &variant, 4);
         }
-        const int rounding = sseRounding();
         setSseRounding(g_callerRounding);
         gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
         gsSetCurrentGifPath(1u);
         for (size_t i = nativePass1 ? 1 : 0; i < kicks.size(); ++i)
             sendKick(kicks[i]);
         gsSetCurrentGifPath(3u);
-        setSseRounding(rounding);
         ++g_nativeEnv.drawn;
         return true;
     }
@@ -3024,14 +3034,12 @@ namespace
             ++g_nativeRedraw.fallback;
             return false;
         }
-        const int rounding = sseRounding();
         setSseRounding(g_callerRounding);
         gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
         gsSetCurrentGifPath(1u);
         for (const auto &k : kicks)
             sendKick(k);
         gsSetCurrentGifPath(3u);
-        setSseRounding(rounding);
         ++g_nativeRedraw.drawn;
         return true;
     }
@@ -3049,14 +3057,12 @@ namespace
             ++g_nativeRedraw.fallback;
             return false;
         }
-        const int rounding = sseRounding();
         setSseRounding(g_callerRounding);
         gsSetPath1Producer(c.startPc, true); // draw sources: a C++ reproduction sends these
         gsSetCurrentGifPath(1u);
         for (const auto &k : kicks)
             sendKick(k);
         gsSetCurrentGifPath(3u);
-        setSseRounding(rounding);
         ++g_nativeRedraw.drawn;
         return true;
     }
@@ -3520,8 +3526,39 @@ namespace
             else if (lit && t38 == 0x19u && isRigidPipeline(c.vuCode, c.vuData, c.codeGeneration))
                 handled = drawNativeRigid(c);
             else
+            {
+                vcs::hleworld::WorldMesh *cap = t_meshCapture;
                 handled = drawNative(c);
+                if (handled && cap && cap->valid && isWorldPipeline(c.vuCode, c.vuData, c.codeGeneration))
+                {
+                    const IVec4 i47 = loadI(c.vuData, 47), i48 = loadI(c.vuData, 48), i52 = loadI(c.vuData, 52);
+                    const uint32_t mask = static_cast<uint32_t>(i48.v[2]);
+                    if ((mask & 0x3FFu) == 0x3FFu && i47.v[0] >= 0 && i47.v[2] >= 0 && i47.v[3] >= 0)
+                    {
+                        const uint32_t posRel = static_cast<uint32_t>(i47.v[0]);
+                        const uint32_t uvRel = static_cast<uint32_t>(i47.v[2]);
+                        const uint32_t colRel = static_cast<uint32_t>(i47.v[3]);
+                        if (posRel + cap->count <= 1024u && uvRel + cap->count <= 1024u && colRel + cap->count <= 1024u &&
+                            posRel > 0u)
+                        {
+                            const IVec4 hdr = loadI(c.vuData, posRel + (c.top & 0x3FFu) - 1u);
+                            if (static_cast<uint32_t>(hdr.v[2]) == cap->count)
+                            {
+                                cap->topMasked = true;
+                                cap->relPosBase = static_cast<uint16_t>(posRel);
+                                cap->relUvBase = static_cast<uint16_t>(uvRel);
+                                cap->relColBase = static_cast<uint16_t>(colRel);
+                                static const bool safeSkip = !(std::getenv("VCS_RSL_SAFE_SKIP_UNPACK") &&
+                                                               std::getenv("VCS_RSL_SAFE_SKIP_UNPACK")[0] == '0');
+                                cap->skipPosOnReplay = !safeSkip && ((i52.v[0] & 0xFFFFu) != 0xE9u);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        if (!handled)
+            flushMeshFallback();
         setSseRounding(rounding);
         // PS2X_HLE_STATS=1: which stage tables (38-41, entry 52.x) of 0x0030 still run on the VU1, every 10 s
         static const bool stats = std::getenv("PS2X_HLE_STATS") != nullptr;
@@ -3608,4 +3645,9 @@ namespace
 }
 
 void vcs::hleworld::setMeshCapture(WorldMesh *capture) { t_meshCapture = capture; }
-void vcs::hleworld::setMeshHint(const WorldMesh *hint) { t_meshHint = hint; }
+void vcs::hleworld::setMeshHint(const WorldMesh *hint, ReplayFallbackFn onFallback, void *fallbackCtx)
+{
+    t_meshHint = hint;
+    t_meshFallback = hint ? onFallback : nullptr;
+    t_meshFallbackCtx = hint ? fallbackCtx : nullptr;
+}

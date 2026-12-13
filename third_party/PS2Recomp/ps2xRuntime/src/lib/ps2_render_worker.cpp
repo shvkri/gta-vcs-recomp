@@ -400,6 +400,11 @@ namespace ps2_render_worker
         return t_onWorker && !t_onGsStage && g_gsStageOn.load(std::memory_order_relaxed) == 1;
     }
 
+    bool gsStageActive()
+    {
+        return enabled() && g_gsStageOn.load(std::memory_order_relaxed) == 1;
+    }
+
     bool onGsStage()
     {
         return t_onGsStage;

@@ -389,23 +389,22 @@ namespace
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+    const bool g_rwFrameSse = !(std::getenv("VCS_NATIVE_RWFRAME_SSE") && *std::getenv("VCS_NATIVE_RWFRAME_SSE") == '0');
+
     void rwMatrixMulDirect(uint8_t *rdram, uint32_t dstPhys, uint32_t m1Phys, uint32_t m2Phys)
     {
-        static const bool useSse = !(std::getenv("VCS_NATIVE_RWFRAME_SSE") && *std::getenv("VCS_NATIVE_RWFRAME_SSE") == '0');
-        if (useSse)
+        if (g_rwFrameSse)
         {
             // Fast 4-lane SSE path preserving exact operand order & no-FMA rounding; falls back on denormals or exp==255.
             const __m128 xyzMask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
-            const __m128i absMask = _mm_set1_epi32(0x7FFFFFFF);
-            const __m128i minNorm = _mm_set1_epi32(0x00800000);
-            const __m128i maxFin = _mm_set1_epi32(0x7F7FFFFF);
-            const __m128i zero = _mm_setzero_si128();
-            __m128i bad = zero;
+            const __m128i bias = _mm_set1_epi32(0x01000000);
+            const __m128i twoBias = _mm_set1_epi32(0x02000000);
+            __m128i minSafe = twoBias;
             auto check = [&](__m128 v) {
-                const __m128i av = _mm_and_si128(_mm_castps_si128(v), absMask);
-                const __m128i den = _mm_and_si128(_mm_cmplt_epi32(av, minNorm), _mm_cmpgt_epi32(av, zero));
-                const __m128i inf = _mm_cmpgt_epi32(av, maxFin);
-                bad = _mm_or_si128(bad, _mm_or_si128(den, inf));
+                const __m128i u = _mm_add_epi32(_mm_castps_si128(v), _mm_castps_si128(v));
+                const __m128i s = _mm_add_epi32(u, bias);
+                const __m128i safe = _mm_or_si128(s, _mm_cmpeq_epi32(s, bias));
+                minSafe = _mm_min_epu32(minSafe, safe);
             };
             const __m128 b0 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + m2Phys + 0u)), xyzMask);
             const __m128 b1 = _mm_and_ps(_mm_loadu_ps(reinterpret_cast<const float *>(rdram + m2Phys + 16u)), xyzMask);
@@ -432,7 +431,7 @@ namespace
             const __m128 t2 = mulRow(a3);
             const __m128 o3 = _mm_add_ps(t2, b3);
             check(o3);
-            if (_mm_testz_si128(bad, bad))
+            if (_mm_movemask_epi8(_mm_cmpeq_epi32(minSafe, twoBias)) == 0xFFFF)
             {
                 auto store3 = [&](uint32_t off, __m128 v) {
                     _mm_storel_pi(reinterpret_cast<__m64 *>(rdram + dstPhys + off), v);
@@ -513,6 +512,63 @@ namespace
         ctx->pc = GPR_U32(ctx, 31);
     }
 
+    PS2Runtime::RecompiledFunction g_origRwFrameTouch = nullptr;
+
+    PS2_GUEST_CC void rwFrameTouchNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t a0 = GPR_U32(ctx, 4);
+        const uint32_t phys = a0 & 0x1FFFFFFFu;
+        if (ctx->pc != 0x001B4688u || a0 == 0u || phys >= PS2_RAM_SIZE - 0x9Cu ||
+            g_ps2ReadWatch.span || g_ps2WriteWatch.span)
+        {
+            g_origRwFrameTouch(rdram, ctx, runtime);
+            return;
+        }
+        uint32_t obj = 0u;
+        std::memcpy(&obj, rdram + phys + 0x98u, 4);
+        const uint32_t objPhys = obj & 0x1FFFFFFFu;
+        if (obj == 0u || objPhys >= PS2_RAM_SIZE - 4u)
+        {
+            g_origRwFrameTouch(rdram, ctx, runtime);
+            return;
+        }
+        static const bool verify = std::getenv("VCS_NATIVE_RWFRAME_VERIFY") != nullptr;
+        if (verify)
+        {
+            const uint8_t origA = rdram[objPhys + 3u];
+            const uint8_t origB = rdram[phys + 3u];
+            const R5900Context savedCtx = *ctx;
+            rdram[objPhys + 3u] |= 1u;
+            rdram[phys + 3u] |= 2u;
+            const uint8_t natA = rdram[objPhys + 3u];
+            const uint8_t natB = rdram[phys + 3u];
+            rdram[phys + 3u] = origB;
+            rdram[objPhys + 3u] = origA;
+            *ctx = savedCtx;
+            g_origRwFrameTouch(rdram, ctx, runtime);
+            static uint64_t checked = 0, diffs = 0;
+            ++checked;
+            if (rdram[objPhys + 3u] != natA || rdram[phys + 3u] != natB || GPR_U32(ctx, 2) != a0)
+            {
+                if (++diffs <= 20)
+                    std::fprintf(stderr,
+                                 "[rwframe-verify] 0x1B4688 mismatch #%llu a0=0x%08x obj=0x%08x nat=(%02x,%02x) got=(%02x,%02x) v0=0x%08x\n",
+                                 (unsigned long long)diffs, a0, obj, natA, natB,
+                                 rdram[objPhys + 3u], rdram[phys + 3u], GPR_U32(ctx, 2));
+            }
+            if ((checked & 0xFFFFFu) == 0u)
+                std::fprintf(stderr, "[rwframe-verify] 0x1B4688 checked=%llu diffs=%llu\n", (unsigned long long)checked, (unsigned long long)diffs);
+            return;
+        }
+        rdram[objPhys + 3u] |= 1u;
+        rdram[phys + 3u] |= 2u;
+        SET_GPR_U64(ctx, 2, static_cast<uint64_t>(static_cast<int32_t>(a0)));
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    struct RwFrameItem { uint32_t node, dirty; };
+    std::vector<RwFrameItem> g_rwFrameOverflow;
+
     PS2_GUEST_CC void rwFrameUpdateNative(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t root = GPR_U32(ctx, 4), rootDirty = GPR_U32(ctx, 5);
@@ -524,31 +580,44 @@ namespace
         auto runNative = [&](uint8_t *mem) -> bool {
             if (root == 0u)
                 return true;
-            struct Item { uint32_t node, dirty; };
-            Item localBuf[64];
-            static thread_local std::vector<Item> heapStack;
-            heapStack.clear();
+            constexpr size_t kInlineCap = 64u;
+            RwFrameItem localBuf[kInlineCap];
             size_t sp = 0;
+            bool useOverflow = false;
             auto push = [&](uint32_t n, uint32_t d) {
-                if (heapStack.empty() && sp < 64u)
+                if (!useOverflow && sp < kInlineCap)
                     localBuf[sp++] = {n, d};
                 else
                 {
-                    if (heapStack.empty())
-                        heapStack.assign(localBuf, localBuf + sp);
-                    heapStack.push_back({n, d});
+                    if (!useOverflow)
+                    {
+                        g_rwFrameOverflow.assign(localBuf, localBuf + sp);
+                        useOverflow = true;
+                    }
+                    g_rwFrameOverflow.push_back({n, d});
                 }
             };
             push(root, rootDirty);
-            while (heapStack.empty() ? (sp > 0) : !heapStack.empty())
+            while (useOverflow ? !g_rwFrameOverflow.empty() : (sp > 0))
             {
-                const Item cur = heapStack.empty() ? localBuf[--sp] : [&] { Item it = heapStack.back(); heapStack.pop_back(); return it; }();
+                RwFrameItem cur;
+                if (!useOverflow)
+                    cur = localBuf[--sp];
+                else
+                {
+                    cur = g_rwFrameOverflow.back();
+                    g_rwFrameOverflow.pop_back();
+                }
                 uint32_t node = cur.node, pd = cur.dirty;
                 while (node != 0u)
                 {
                     const uint32_t p = node & 0x1FFFFFFFu;
                     if (p >= PS2_RAM_SIZE - 0xA0u)
+                    {
+                        if (useOverflow)
+                            g_rwFrameOverflow.clear();
                         return false;
+                    }
                     const uint32_t flags = mem[p + 3u];
                     const uint32_t dirty = pd | flags;
                     if (dirty & 2u)
@@ -557,7 +626,11 @@ namespace
                         std::memcpy(&parent, mem + p + 4u, 4);
                         const uint32_t parentM = (parent + 0x50u) & 0x1FFFFFFFu;
                         if (parentM >= PS2_RAM_SIZE - 0x40u)
+                        {
+                            if (useOverflow)
+                                g_rwFrameOverflow.clear();
                             return false;
+                        }
                         rwMatrixMulDirect(mem, p + 0x50u, p + 0x10u, parentM);
                         mem[p + 3u] = static_cast<uint8_t>(flags & 0xFDu);
                     }
@@ -1848,6 +1921,9 @@ namespace
             g_origRwFrameUpdate = runtime.lookupFunction(0x001B4FB8u);
             if (g_origRwFrameUpdate)
                 runtime.replaceFunction(0x001B4FB8u, &rwFrameUpdateNative);
+            g_origRwFrameTouch = runtime.lookupFunction(0x001B4688u);
+            if (g_origRwFrameTouch)
+                runtime.replaceFunction(0x001B4688u, &rwFrameTouchNative);
         }
         if (!std::getenv("VCS_NATIVE_SPHERE_TEST") || std::getenv("VCS_NATIVE_SPHERE_TEST")[0] != '0')
         {

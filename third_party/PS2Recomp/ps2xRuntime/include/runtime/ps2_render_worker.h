@@ -70,6 +70,7 @@ namespace ps2_render_worker
     void setGsHandler(GsHandler handler);  // the GS front end, once
     // GS calls made on this thread go to the GS stage (the worker, with the stage on)
     bool gsStage();
+    bool gsStageActive();
     bool onGsStage();
     // Room for a command and `bytes` of payload (the worker only); fill it, then gsSend(). nullptr: too large for the
     // queue - the GS stage has been drained, call the GS directly.

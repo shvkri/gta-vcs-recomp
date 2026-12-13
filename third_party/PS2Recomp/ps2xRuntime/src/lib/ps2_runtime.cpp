@@ -563,13 +563,34 @@ namespace
     uint64_t g_hostTick = 0, g_tickTaken = 0;
     std::atomic<bool> g_hostPaced{false};
     std::atomic<uint64_t> g_framesPosted{0}, g_framesTaken{0}; // frames on their way to the window
+    std::atomic<uint32_t> g_framesQueued{0};                 // completed GS frames currently in m_queue
     int g_deferredTick = -1; // a tick held back by a backlog: frames allowed on their way when it goes (g_tickMutex)
+
+    bool pacingStallFixEnabled()
+    {
+        static const bool on = [] {
+            const char *e = std::getenv("PS2X_PACING_STALL_FIX");
+            return !(e && e[0] == '0');
+        }();
+        return on;
+    }
+
+    uint64_t pipelineAllowance()
+    {
+        const uint64_t stages = (ps2_render_worker::enabled() ? 1ull : 0ull) +
+                                (ps2_render_worker::gsStageActive() ? 1ull : 0ull);
+        return stages > 0ull ? stages : 1ull;
+    }
 
     // a tick, when no more than `allowed` frames are on their way; held back until then otherwise (g_tickMutex held)
     bool releaseTickLocked(uint64_t allowed)
     {
         const uint64_t posted = g_framesPosted.load(std::memory_order_relaxed), taken = g_framesTaken.load(std::memory_order_relaxed);
-        if (posted > taken && posted - taken > allowed)
+        const uint64_t effective = (pacingStallFixEnabled() && allowed > 0u &&
+                                    g_framesQueued.load(std::memory_order_relaxed) == 0u)
+                                       ? std::max<uint64_t>(allowed, pipelineAllowance())
+                                       : allowed;
+        if (posted > taken && posted - taken > effective)
             return false;
         ++g_hostTick;
         return true;
@@ -614,23 +635,33 @@ void ps2NoteFramesTaken(uint32_t frames)
         g_tickCv.notify_all();
 }
 
-void ps2HostTick(bool lead, bool paced)
+void ps2SetFramesQueued(uint32_t queued)
 {
-    // A backlog (ps2_present.h): with paced host frames the frame starts at the next tick instead - which brings its phase
-    // back to ready-just-in-time (started on a later release it would be a host frame late again). Unpaced (the GPU or
-    // the CPU is the limit) the frame waiting is what keeps the GPU fed: the tick goes when the main thread takes it
-    // (ps2NoteFramesTaken), a few ms later in the same host frame.
+    g_framesQueued.store(queued, std::memory_order_relaxed);
+}
+
+bool ps2HostTick(bool lead, bool paced)
+{
+    const bool pacingStallFix = pacingStallFixEnabled();
+    // A backlog (ps2_present.h): when host-paced and no frame is ready yet, wait until ps2NoteFramesTaken releases
+    // it (`g_deferredTick`) instead of discarding the entire period (which caused 100 Hz -> 49.7 fps alternating drops
+    // near 10 ms frame times). When m_queue is empty, allow one frame per active async pipeline stage (RenderWorker +
+    // GsStage) so stages run concurrently without stalling GameThread, and never clobber g_deferredTick on lead.
     {
         std::lock_guard<std::mutex> lock(g_tickMutex);
         const uint64_t allowed = lead ? 0u : 1u;
         if (!releaseTickLocked(allowed))
         {
-            g_deferredTick = (lead || paced) ? -1 : static_cast<int>(allowed);
-            return;
+            if (!lead)
+                g_deferredTick = (pacingStallFix || !paced) ? static_cast<int>(allowed) : -1;
+            else if (!pacingStallFix)
+                g_deferredTick = -1;
+            return false;
         }
         g_deferredTick = -1;
     }
     g_tickCv.notify_all();
+    return true;
 }
 
 bool ps2WaitHostTick()
@@ -3506,19 +3537,32 @@ void PS2Runtime::run()
         // ready just in time instead of a host frame late. PS2X_FRAME_LEAD=0: at the host frame's start (no lead);
         // PS2X_FRAME_LEAD_MARGIN_US=<us> (1500).
         {
-            static const bool leadOn = [] {
+            static const int leadMode = [] {
                 const char *e = std::getenv("PS2X_FRAME_LEAD");
-                return !(e && e[0] == '0');
+                if (!e || !*e)
+                    return 0;
+                if (e[0] == '0')
+                    return 0;
+                if (e[0] == '2' || std::strcmp(e, "force") == 0)
+                    return 2;
+                return 1;
             }();
             static const int64_t marginNs = [] {
                 const char *e = std::getenv("PS2X_FRAME_LEAD_MARGIN_US");
                 return (e && *e ? std::atoll(e) : 1500ll) * 1000ll;
             }();
             const int64_t build = gsHwFrameBuildNs();
-            const bool lead = leadOn && g_hostPaced.load(std::memory_order_relaxed) && build > 0 && !prePresentTicked;
-            platform::setFrameLead(lead ? static_cast<uint64_t>(build + marginNs) : 0u, [] {
+            const uint64_t period = platform::framePeriodNs();
+            const uint64_t leadTotal = (build > 0 && build + marginNs > 0) ? static_cast<uint64_t>(build + marginNs) : 0ull;
+            // Frame lead cuts latency only when genuine idle slack exists inside the host period; when build + margin
+            // approaches or exceeds period (e.g. 100 Hz / 10 ms), early lead wakes stall GameThread into sawtooth drops.
+            const bool hasSlack = (leadMode == 2) ||
+                                  (period > 0ull && leadTotal * 4ull <= period * 3ull && leadTotal + 2000000ull < period);
+            const bool lead = (leadMode != 0) && hasSlack && g_hostPaced.load(std::memory_order_relaxed) &&
+                              build > 0 && !prePresentTicked;
+            platform::setFrameLead(lead ? leadTotal : 0u, []() -> bool {
                 platform::pumpEvents(false);
-                ps2HostTick(true);
+                return ps2HostTick(true);
             });
         }
         platform::waitNextFrame();

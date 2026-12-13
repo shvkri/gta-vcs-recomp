@@ -755,13 +755,11 @@ namespace platform
             return;
         }
         g_slept = true;
-        // the frame lead: wake early for its call, then sleep the rest (none when its time has passed)
         const uint64_t lead = std::min(g_leadNs, kPeriodNs);
         if (g_atLead && lead && g_nextFrameNs - lead > now)
         {
             SDL_DelayPrecise(g_nextFrameNs - lead - now);
-            g_atLead();
-            g_leadRan = true;
+            g_leadRan = g_atLead();
             const uint64_t after = SDL_GetTicksNS();
             if (g_nextFrameNs > after)
                 SDL_DelayPrecise(g_nextFrameNs - after);
@@ -1110,5 +1108,10 @@ namespace platform
             return false;
         const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
         return std::fclose(f) == 0 && ok;
+    }
+
+    uint64_t framePeriodNs()
+    {
+        return g_framePeriodNs.load(std::memory_order_relaxed);
     }
 }

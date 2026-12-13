@@ -228,6 +228,7 @@ namespace rhi
             case BlendFactor::InvSrc1Alpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
             case BlendFactor::Constant: return VK_BLEND_FACTOR_CONSTANT_COLOR;
             case BlendFactor::InvConstant: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+            case BlendFactor::DstColor: return VK_BLEND_FACTOR_DST_COLOR;
             }
             return VK_BLEND_FACTOR_ONE;
         }

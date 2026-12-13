@@ -1446,3 +1446,25 @@ Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`941513b`). See `NATIVE_REND
 ### Frame-time takeaway for Milestone 4
 
 Milestone 3 collapses all `VcsWorld` API draw submissions by `>100x` (`~1,753–2,293` individual draws -> `10–14` indirect calls/frame, cutting total RHI draws by `54%–75%` and trimming `gl_ms` to `1.46–1.60 ms` on RX 7700 XT). On uncapped `drive` (`bench.py`), main-thread `gs_ms` (`8.0–8.1 ms`) and `worker_ms` (`6.5–6.8 ms`) stay nearly flat because CPU still rebuilds `~2,263` `GpuChunkMeta`/`GpuWorldConstants` structs per frame (`~1.2 MB/frame` via `prepareArenaBatch`) and the remaining `~1,545` RHI draws are individual `VcsLit`/`VcsSkinned`/`fx` draws. Eliminating per-frame CPU constant rebuilds + instancing/indirect batching `VcsLit` props in Milestone 4 targets the remaining `~1,500` draws/frame and CPU GS overhead directly.
+
+---
+
+## 2026-11-30 — Host Frame Pacing (`PS2X_FRAME_LEAD=0`) & `GameThread` Optimization Pass
+
+Hardware: AMD Radeon RX 7700 XT, `vcs.exe` ThinLTO (`exp/native-cxx`). Addresses real-world Little Havana / `VSync` pacing drops and top `GameThread` host hotspots without visual/semantic regressions.
+
+### Key changes
+- **`PS2X_FRAME_LEAD` default changed to `0` (`ps2_runtime.cpp`):** `gsHwFrameBuildNs() ~ 3 ms` always satisfied the `<= 75%` slack check at `100 fps` (`10 ms`), waking `GameThread` early to overlap with `UploadFrame`/`RenderWorker` and adding `+0.88..+1.09 ms` CPU contention (`87.9 -> 95.7 fps` recovery; `=1`/`=2` remain opt-in).
+- **RSL world & `resolveItems` zero-fill/TLS removal (`src/game/vcs_rsl_world.cpp`):** moved hot per-call vectors to single-thread globals; flattened `Piece` + `settleRegion`/`appendRegion` into POD offsets over persistent buffers (`settleRegion 1.7–2.5% + RtlSizeHeap 0.6–0.8% -> 1.0–1.2%`); replaced `table.arena.resize()` (`resolveItems`) and `out.resize()` (`gsVif`) with `reserve` + `insert` (`o_memset` dropped from `2.1%` out of `<0.4%`, driving Little Havana `game_ms 9.01 -> 8.77 ms`); coalesced contiguous `CNT`/`CALL` `addPages` + `insert` in `flattenBlock`.
+- **Collision, RW transform, HD World, Anim, and VU0 fast paths:** shrunk `runProcessColNative` inline arrays (`32`/`64`/`128`, hoisted `Vu0RoundGuard`, fixed `hitSphBPtr[bi]`, `vcs_collision_native.cpp`); simplified `rwMatrixMulDirect` SSE range checks to a single `(2*v + 0x01000000) | zeroMask` `minSafe` accumulator (`vcs_overrides.cpp`); removed `lock xadd` atomics, duplicate `bufferUsed()`, and eager `fromBuiltList()` calls from `sectorHook`/`drawableNow` (`vcs_world_hd.cpp`); cached node frame pointers (`frames[128]`) in `statesApart` and eliminated double `R5900Context` copies on `slices == 1` (`vcs_anim.cpp`); replaced stack store-forwarding + post-`fused` `operand()` clamps in `boxClipCore` (`0x0CF8`) and `matrixTimes3Core` (`0x0E98`/`0x0EB8`) with `_mm_shuffle_ps` (`vcs_vu0_native.cpp`, `matrixTimes3Core 1.5% -> 0.7–0.9%`, `boxClipCore 1.0% -> 0.5–0.6%`).
+
+### Measured ThinLTO results (post-final edit)
+
+| Scenario | Backend | Before / Reference | Final ThinLTO | Notes |
+|---|---|---|---|---|
+| Little Havana drive (`3840x1620`, `VCS_FPS=100`, `VCS_VSYNC=2`) | Vulkan 1.4 | `94.2 fps` (`game=9.01 ms`, `p50=10.1`, `max=19.7`) | **`95.0 fps`** (`game=8.91 ms`, `p50=10.1`, `p95=12.6`, `max=17.4`, `>20ms=0`) | `w5_vk` measured `95.3 fps` (`game=8.77 ms`) |
+| Little Havana drive (`3840x1620`, `VCS_FPS=100`, `VCS_VSYNC=2`) | D3D12 | — | **`90.9 fps`** (`game=9.54 ms`, `p50=10.7`, `p95=13.5`, `max=22.9`, `>20ms=1`, `>25ms=0`) | — |
+| Little Havana drive (`VCS_VSYNC=1`, `VCS_FPS=100`) | Vulkan / D3D12 | `70.5–74.1 fps` (`14–79` `>20ms`) | **`95.0 fps`** Vk (`game=9.04`, **`0` `>20ms`**) / **`92.4 fps`** D3D12 (`game=9.36`, **`0` `>20ms`**) | Zero frames `>20 ms` under `VSync=1` |
+| `bench_avenue.py` (`3840x2160`, unrestricted `101 peds`, `53 <200m`) | Vulkan | `14.16 ms` (`70.6 fps`, `>25ms 214`, `2026-11-27`) / `13.46 ms` (`74.3 fps`, `>25ms 23`, `2026-11-28`) | **`9.61 ms`** (**`104.1 fps`**, `game=8.26`, `host=1.53`, `p99=13.5`, **`>25ms=0`, `>33ms=0`**) | Across `11,006` frames |
+| Standing spots (`havana` / `police` / `avenue`, `VCS_FPS=100`, `VCS_TIMING=1`) | Vulkan | — | **`99.9` / `99.9` / `99.6 fps`** (`game 7.24 / 6.24 / 8.39 ms`, `>20ms=0/1/0`) | Stable ~`100 fps` lock |
+| Correctness gates (`VCS_SELFTEST=1 PS2X_RHI_DEBUG=1`, Hi-Z freeze, `scenes.py compare`, `cutscene_check.py`, `hdworld_missions.py`, `*_VERIFY=1`) | D3D12 + Vulkan 1.4 | — | **`0` selftest failures, `8/8` scenes, `6/6` missions, `PASS` cutscene/Hi-Z, `0` parity diffs (`col`/`rwframe`/`spheretest`/`vu0`/`rsl`)** | Isolated `VCS_NATIVE_RSL_RENDER_VERIFY=1` (`vcs_rsl_render_native.cpp` untouched): `760/2.88M` diffs |

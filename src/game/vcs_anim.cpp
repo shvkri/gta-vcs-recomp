@@ -91,7 +91,7 @@ namespace vcs::anim
         struct Slice
         {
             vcs_anim_worker::Fn fn = nullptr;
-            uint32_t ad = 0, first = 0, end = 0, args = 0, argCount = 0, slot = 0;
+            uint32_t ad = 0, first = 0, end = 0, args = 0, argCount = 0, slot = 0, pc = 0;
             const R5900Context *base = nullptr;
             bool advance = false; // the args' pointers move on 0x20 a node (args[1] set)
             uint32_t csr = 0;     // the game thread's MXCSR (rounding, flush to zero): the same on every thread
@@ -99,7 +99,8 @@ namespace vcs::anim
 
         void runSlice(uint8_t *rdram, const Slice &s)
         {
-            _mm_setcsr(s.csr);
+            if (_mm_getcsr() != s.csr)
+                _mm_setcsr(s.csr);
             // its copy of args, the pointers where node `first` finds them
             const uint32_t args = kGuestArea + s.slot * kGuestSlot;
             for (uint32_t k = 0; k < s.argCount; ++k)
@@ -122,7 +123,7 @@ namespace vcs::anim
                 SET_GPR_U32(&ctx, 5, args);
                 SET_GPR_U32(&ctx, 29, kGuestArea + (s.slot + 1u) * kGuestSlot - 0x40u);
                 SET_GPR_U32(&ctx, 31, 0x00401B24u); // after the loop's JALR
-                ctx.pc = s.base->pc;
+                ctx.pc = s.pc;
                 s.fn(rdram, &ctx, g_runtime);
             }
         }
@@ -357,14 +358,33 @@ namespace vcs::anim
             // matrix form) apart from every other node's
             const uint32_t nodes = rd32(rdram, ad + 0x10u);
             const uint32_t wLo = callback == kQuatCallback ? 8u : 0x10u, wHi = callback == kQuatCallback ? 0x24u : 0x4Cu;
-            for (uint32_t i = 0; i < count; ++i)
+            constexpr uint32_t kMaxCachedNodes = 128u;
+            uint32_t frames[kMaxCachedNodes];
+            if (count <= kMaxCachedNodes)
             {
-                const uint32_t fi = rd32(rdram, nodes + i * kNodeSize + 0x10u);
-                for (uint32_t j = 0; j < i; ++j)
+                for (uint32_t i = 0; i < count; ++i)
                 {
-                    const uint32_t fj = rd32(rdram, nodes + j * kNodeSize + 0x10u);
-                    if (fi + wLo < fj + wHi && fj + wLo < fi + wHi)
-                        return false;
+                    const uint32_t fi = rd32(rdram, nodes + i * kNodeSize + 0x10u);
+                    frames[i] = fi;
+                    for (uint32_t j = 0; j < i; ++j)
+                    {
+                        const uint32_t fj = frames[j];
+                        if (fi + wLo < fj + wHi && fj + wLo < fi + wHi)
+                            return false;
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const uint32_t fi = rd32(rdram, nodes + i * kNodeSize + 0x10u);
+                    for (uint32_t j = 0; j < i; ++j)
+                    {
+                        const uint32_t fj = rd32(rdram, nodes + j * kNodeSize + 0x10u);
+                        if (fi + wLo < fj + wHi && fj + wLo < fi + wHi)
+                            return false;
+                    }
                 }
             }
             // the arrays: what each one's nodes read - all `count` of them - must not reach what another one's nodes write
@@ -391,6 +411,9 @@ namespace vcs::anim
             return true;
         }
 
+        const bool g_animGuard = !(std::getenv("VCS_ANIM_GUARD") && std::getenv("VCS_ANIM_GUARD")[0] == '0');
+        alignas(16) R5900Context g_animBaseCtx;
+
         // the loop with the copies: in slices on the pool (Parallel), or in one piece here
         unsigned runCopies(uint8_t *rdram, R5900Context *ctx, vcs_anim_worker::Fn fn, uint32_t callback, bool parallel)
         {
@@ -408,19 +431,21 @@ namespace vcs::anim
             if (rd32(rdram, ad + 0xCu))
                 for (uint32_t i = 0; i < count; ++i)
                     roots += (rdram[(nodes + i * kNodeSize) & PS2_RAM_MASK] & 8u) != 0;
-            alignas(16) static thread_local R5900Context base;
-            std::memcpy(&base, ctx, offsetof(R5900Context, vu0_vf));
-            std::memcpy(base.f, ctx->f, sizeof(base.f) + sizeof(base.f_acc) + sizeof(base.fcr31));
-            base.pc = callback;
             unsigned slices = 1;
-            static const bool guard = !(std::getenv("VCS_ANIM_GUARD") && std::getenv("VCS_ANIM_GUARD")[0] == '0');
             // (the check only where the loop would be sliced at all)
             const unsigned want = parallel && g_pool ? std::min<unsigned>(g_pool->workers() + 1u, count / 6u) : 1u;
-            if (want > 1 && roots <= 1 && (!guard || statesApart(rdram, ad, callback, args, argCount, count)))
+            if (want > 1 && roots <= 1 && (!g_animGuard || statesApart(rdram, ad, callback, args, argCount, count)))
                 slices = want;
             else if (want > 1)
-                g_together.fetch_add(1, std::memory_order_relaxed);
+                g_together.store(g_together.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
             slices = std::max(1u, std::min(slices, kMaxSlots));
+            const R5900Context *basePtr = ctx;
+            if (slices > 1)
+            {
+                std::memcpy(&g_animBaseCtx, ctx, offsetof(R5900Context, vu0_vf));
+                std::memcpy(g_animBaseCtx.f, ctx->f, sizeof(g_animBaseCtx.f) + sizeof(g_animBaseCtx.f_acc) + sizeof(g_animBaseCtx.fcr31));
+                basePtr = &g_animBaseCtx;
+            }
             Slice s[kMaxSlots];
             const uint32_t csr = _mm_getcsr();
             for (unsigned i = 0; i < slices; ++i)
@@ -433,20 +458,21 @@ namespace vcs::anim
                 s[i].args = args;
                 s[i].argCount = argCount;
                 s[i].slot = i;
-                s[i].base = &base;
+                s[i].pc = callback;
+                s[i].base = basePtr;
                 s[i].advance = advance;
             }
             if (slices > 1)
             {
                 g_pool->run(rdram, s, slices);
-                g_parallel.fetch_add(1, std::memory_order_relaxed);
+                g_parallel.store(g_parallel.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
             }
             else
                 runSlice(rdram, s[0]);
             // the args as the game's loop leaves them: every pointer count nodes on
             for (uint32_t k = 1; k < argCount; ++k)
                 wr32(rdram, args + k * 4u, rd32(rdram, args + k * 4u) + (advance ? kStateSize * count : 0u));
-            g_nodes.fetch_add(count, std::memory_order_relaxed);
+            g_nodes.store(g_nodes.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
             return slices; // how many slices it ran in
         }
 

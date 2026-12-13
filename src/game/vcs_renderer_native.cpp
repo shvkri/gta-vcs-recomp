@@ -506,33 +506,37 @@ namespace
             listAddr = addr;
             nodes.clear();
             std::memcpy(header, rdram + (addr & kRamMask), 0x48);
-            auto walk = [&](uint32_t startOff, uint32_t endOff) {
-                uint32_t head = addr + endOff;
+            auto pushNode = [&](uint32_t nodeAddr) {
+                if (nodeAddr >= addr && nodeAddr < addr + 0x48u)
+                    return;
+                for (const NodeEntry &existing : nodes)
+                    if (existing.addr == nodeAddr)
+                        return;
+                NodeEntry ne{};
+                ne.addr = nodeAddr;
+                std::memcpy(ne.data, rdram + (nodeAddr & kRamMask), 16);
+                nodes.push_back(ne);
+            };
+            auto walkNext = [&](uint32_t startOff, uint32_t endOffA, uint32_t endOffB) {
                 uint32_t cur = rd32(rdram, addr + startOff);
                 int guard = 0;
-                while (validRam(cur) && cur != head && guard++ < 4096)
+                while (validRam(cur) && cur != addr + endOffA && cur != addr + endOffB && guard++ < 4096)
                 {
-                    NodeEntry ne{};
-                    ne.addr = cur;
-                    std::memcpy(ne.data, rdram + (cur & kRamMask), 16);
-                    nodes.push_back(ne);
+                    pushNode(cur);
                     cur = rd32(rdram, cur + 8u); // next is at +8 (+8 next, +12 prev)
                 }
             };
-            walk(0x18u, 0x10u); // active list
-            walk(0x2Cu, 0x30u); // free list (wait: +0x2C holds free node head ptr, sentinel at +0x30)
-            // +0x2C itself is free head singly-linked via +0 (Wait: walk both +8 and +0 safely)
+            walkNext(0x18u, 0x00u, 0x10u); // active list: m_head.next (+0x18) -> m_tail (+0x00)
+            walkNext(0x38u, 0x20u, 0x30u); // free list: m_freeHead.next (+0x38) -> m_freeTail (+0x20)
+            // Also walk free tail backward (+12) / singly-linked (+0) in case any node was unlinked asymmetrically.
             uint32_t fcur = rd32(rdram, addr + 0x2Cu);
             int guard = 0;
-            while (validRam(fcur) && fcur != addr + 0x30u && guard++ < 4096)
+            while (validRam(fcur) && fcur != addr + 0x30u && fcur != addr + 0x20u && guard++ < 4096)
             {
-                NodeEntry ne{};
-                ne.addr = fcur;
-                std::memcpy(ne.data, rdram + (fcur & kRamMask), 16);
-                nodes.push_back(ne);
-                uint32_t nxt8 = rd32(rdram, fcur + 8u);
-                uint32_t nxt0 = rd32(rdram, fcur + 0u);
-                fcur = validRam(nxt8) ? nxt8 : nxt0;
+                pushNode(fcur);
+                const uint32_t nxt12 = rd32(rdram, fcur + 12u);
+                const uint32_t nxt0 = rd32(rdram, fcur + 0u);
+                fcur = validRam(nxt12) ? nxt12 : nxt0;
             }
         }
 
@@ -4464,6 +4468,9 @@ namespace
                     return true;
                 const uint32_t mi = getModelInfo(rdram, ent);
                 if (!mi || rd8(rdram, mi + 0x10u) == 3u)
+                    return true;
+                const uint64_t f = rd64(rdram, ent + 0x48u);
+                if ((f & 0xEu) == 8ULL && (f & (1ULL << 19)) != 0ULL) // matches hookSetupEntityVisibility unsafeAlloc
                     return true;
                 if (rd16(rdram, mi + 0x3Au) & 0x20u) // could request model (vis==3)
                     return true;

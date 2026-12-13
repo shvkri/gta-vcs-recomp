@@ -179,12 +179,13 @@ namespace platform
     void waitNextFrame();
     // Frame lead (main thread): waitNextFrame wakes `leadNs` before the next host frame and calls `atLead` (an input
     // refresh and the start of the game's next frame, so it is ready by then: docs/PERFORMANCE.md 19); 0 = none.
-    // frameLeadRan(): whether the last waitNextFrame did (then the frame start need not start the game's frame).
-    using FrameLead = void (*)();
+    // frameLeadRan(): whether the last waitNextFrame released a lead tick (then the frame start need not start the game's frame).
+    using FrameLead = bool (*)();
     void setFrameLead(uint64_t leadNs, FrameLead atLead);
     bool frameLeadRan();
     bool frameSlept(); // the last waitNextFrame waited for its time (false: the host frame took the whole period or more)
     void setFrameRate(double hz); // host frames per second for waitNextFrame (any thread; 60 by default)
+    uint64_t framePeriodNs();     // current host frame period in ns (0 = uncapped, any thread)
     double displayRefreshHz();    // the window's monitor's refresh rate (60 when unknown)
     void delayPrecise(uint64_t ns); // sleep with sub-millisecond precision (any thread)
 

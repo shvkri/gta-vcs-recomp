@@ -177,6 +177,7 @@ namespace rhi
             case BlendFactor::InvSrc1Alpha: return D3D12_BLEND_INV_SRC1_ALPHA;
             case BlendFactor::Constant: return D3D12_BLEND_BLEND_FACTOR;
             case BlendFactor::InvConstant: return D3D12_BLEND_INV_BLEND_FACTOR;
+            case BlendFactor::DstColor: return D3D12_BLEND_DEST_COLOR;
             }
             return D3D12_BLEND_ONE;
         }
@@ -2105,7 +2106,6 @@ namespace rhi
                         }
                     }
                 }
-                flushBarriers();
             }
 
             uint32_t registerBindlessTexture(Texture *texture, Sampler *sampler) override

@@ -74,9 +74,9 @@ namespace render
         float screenParams[4]{};   // targetW, targetH, pixelCentreOffset, 0
         float hizDims[4]{};        // hizW, hizH, maxMip, depthBias
         uint32_t counts[4]{};      // candCount, retryCapacity, flags, bucketCount
-        uint32_t bucketArgBase[8]{};
+        uint32_t bucketArgBase[16]{};
     };
-    static_assert(sizeof(GpuCullParams) == 80u);
+    static_assert(sizeof(GpuCullParams) == 112u);
 
     inline uint32_t calcMipLevels(uint32_t width, uint32_t height)
     {

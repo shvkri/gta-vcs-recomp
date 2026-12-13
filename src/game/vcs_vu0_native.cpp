@@ -61,14 +61,6 @@ namespace
             ctx->vi[i] = static_cast<uint16_t>(r.vi[i]);
     }
 
-    // VF = a * b.bc  (MUL / MULA with a broadcast)
-    vu1v::V mulBc(const float *a, const float *b, int bc) { return operand(vu1v::mul(operand(load(a)), splat(vu1fast::operand(b[bc])))); }
-    // ACC + a * b.bc  (MADD / MADDA)
-    vu1v::V maddBc(const float *acc, const float *a, const float *b, int bc)
-    {
-        return fused<0xFu, false>(operand(load(acc)), operand(load(a)), splat(vu1fast::operand(b[bc])));
-    }
-
     // MAC sign flags of a full-dest result, as FMAND sees them: bit 7 = x ... bit 4 = w
     int16_t signFlags(const __m128 v)
     {
@@ -80,143 +72,195 @@ namespace
     }
     int16_t signFlags(const float *v) { return signFlags(_mm_loadu_ps(v)); }
 
-    void lqi(Vu0Regs &r, int vf, int vi, const uint8_t *data, uint32_t size)
+    // Shared core for 0x0CF8 (boxClip) and direct host clip fast-path (when regSink == nullptr).
+    void boxClipCore(const uint8_t *data, uint32_t size, uint16_t vi15, const __m128 &vf1In, const __m128 &vf2In,
+                     uint32_t &outVi1, uint32_t &outVi2, Vu0Regs *regSink)
     {
-        const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(r.vi[vi])) * 16u) & (size - 1u);
-        std::memcpy(r.vf[vf], data + addr, 16);
-        r.vi[vi] = static_cast<int16_t>(r.vi[vi] + 1);
-    }
-
-    void sqi(Vu0Regs &r, int vf, int vi, uint8_t *data, uint32_t size)
-    {
-        const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(r.vi[vi])) * 16u) & (size - 1u);
-        std::memcpy(data + addr, r.vf[vf], 16);
-        r.vi[vi] = static_cast<int16_t>(r.vi[vi] + 1);
-    }
-
-    // VU0 0x0CF8: sector box vs three plane sets (FUN_002F7528 via FUN_0030C8D4). In: vf1 = box min, vf2 = box max,
-    // vi15 = VU address of the matrices. Out: vi1 / vi2 = per set the sign flags of the box's most negative /
-    // most positive transformed corner (4 bits each, shifted in by 4 per set).
-    void boxClip(R5900Context *ctx, uint8_t *data, uint32_t size)
-    {
-        Vu0Regs r;
-        loadRegs(ctx, r);
-        r.vi[4] = static_cast<int16_t>(r.vi[15] + 24);                     // 0cf8 IADDIU vi4, vi15, 24
-        store<0xFu>(r.vf[31], mulBc(r.vf[0], r.vf[0], 0));                 // 0d00 MULx vf31, vf0, vf0x | IADD vi1 = 0
-        r.vi[1] = 0;
-        store<0x7u>(r.vf[2], operand(vu1v::sub(operand(load(r.vf[2])), operand(load(r.vf[1]))))); // 0d08 SUB.xyz | vi2 = 0
-        r.vi[2] = 0;
-        r.vi[3] = 3;                                                        // 0d10
-        r.vi[5] = 240;                                                      // 0d18
+        uint16_t vi4 = static_cast<uint16_t>(vi15 + 24);                     // 0cf8 IADDIU vi4, vi15, 24
+        const vu1v::V zero = _mm_setzero_ps();                               // 0d00 MULx vf31, vf0, vf0x
+        const vu1v::V vf1 = vu1v::operand(vf1In);
+        const vu1v::V vf2 = operand(vu1v::sub(operand(vf2In), vf1));         // 0d08 SUB.xyz
+        uint16_t vi1 = 0, vi2 = 0;
+        const int16_t vi5 = 240;                                             // 0d18
         auto loadFour = [&](vu1v::V &a0, vu1v::V &a1, vu1v::V &a2, vu1v::V &a3) {
-            const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(r.vi[4])) * 16u) & (size - 1u);
+            const uint32_t addr = (static_cast<uint32_t>(vi4) * 16u) & (size - 1u);
             if (addr + 64u <= size)
             {
                 a0 = _mm_loadu_ps(reinterpret_cast<const float *>(data + addr));
                 a1 = _mm_loadu_ps(reinterpret_cast<const float *>(data + addr + 16u));
                 a2 = _mm_loadu_ps(reinterpret_cast<const float *>(data + addr + 32u));
                 a3 = _mm_loadu_ps(reinterpret_cast<const float *>(data + addr + 48u));
-                r.vi[4] = static_cast<int16_t>(r.vi[4] + 4);
+                vi4 = static_cast<uint16_t>(vi4 + 4);
             }
             else
             {
-                lqi(r, 3, 4, data, size);
-                lqi(r, 4, 4, data, size);
-                lqi(r, 5, 4, data, size);
-                lqi(r, 6, 4, data, size);
-                a0 = load(r.vf[3]);
-                a1 = load(r.vf[4]);
-                a2 = load(r.vf[5]);
-                a3 = load(r.vf[6]);
+                auto loadOne = [&]() -> vu1v::V {
+                    const uint32_t a = (static_cast<uint32_t>(vi4) * 16u) & (size - 1u);
+                    vi4 = static_cast<uint16_t>(vi4 + 1);
+                    return _mm_loadu_ps(reinterpret_cast<const float *>(data + a));
+                };
+                a0 = loadOne();
+                a1 = loadOne();
+                a2 = loadOne();
+                a3 = loadOne();
             }
         };
         vu1v::V m0, m1, m2, m3;
         loadFour(m0, m1, m2, m3);
-        // [perf] as matrixTimes3From: the broadcasts of vf1 / vf2 / vf0.w (not written in the loop) cleaned once, vf31
-        // (0) cleaned once, ACC kept in a register and stored at the end - the same operations (PS2X_VU0_VERIFY=1)
-        const vu1v::V b1x = splat(vu1fast::operand(r.vf[1][0])), b1y = splat(vu1fast::operand(r.vf[1][1])),
-                      b1z = splat(vu1fast::operand(r.vf[1][2])), b2x = splat(vu1fast::operand(r.vf[2][0])),
-                      b2y = splat(vu1fast::operand(r.vf[2][1])), b2z = splat(vu1fast::operand(r.vf[2][2])),
-                      one = splat(vu1fast::operand(r.vf[0][3])), zero = operand(load(r.vf[31]));
-        vu1v::V acc = load(r.acc);
+        const vu1v::V b1x = _mm_shuffle_ps(vf1, vf1, _MM_SHUFFLE(0, 0, 0, 0)),
+                      b1y = _mm_shuffle_ps(vf1, vf1, _MM_SHUFFLE(1, 1, 1, 1)),
+                      b1z = _mm_shuffle_ps(vf1, vf1, _MM_SHUFFLE(2, 2, 2, 2)),
+                      b2x = _mm_shuffle_ps(vf2, vf2, _MM_SHUFFLE(0, 0, 0, 0)),
+                      b2y = _mm_shuffle_ps(vf2, vf2, _MM_SHUFFLE(1, 1, 1, 1)),
+                      b2z = _mm_shuffle_ps(vf2, vf2, _MM_SHUFFLE(2, 2, 2, 2)),
+                      one = splat(1.0f);
+        vu1v::V acc = zero;
         vu1v::V v7{}, v8{}, v9{}, v10{}, lo0{}, lo1{}, lo2{}, hi0{}, hi1{}, hi2{}, v17{}, v18{};
+        int16_t vi3 = 3, vi6 = 0, vi7 = 0;
         do
         {
-            r.vi[1] = static_cast<int16_t>(r.vi[1] << 4);                   // 0d40..0d58 IADD vi1, vi1, vi1 (x4)
+            vi1 = static_cast<uint16_t>(vi1 << 4);
             const vu1v::V v3 = operand(m0), v4 = operand(m1), v5 = operand(m2);
-            acc = operand(vu1v::mul(v3, b1x));                              // 0d40 MULAx  acc = vf3 * vf1x
-            acc = fused<0xFu, false>(operand(acc), v4, b1y);                // 0d48 MADDAy
-            acc = fused<0xFu, false>(operand(acc), v5, b1z);                // 0d50 MADDAz
-            v7 = fused<0xFu, false>(operand(acc), operand(m3), one);        // 0d58 MADDw vf7 = acc + vf6 * 1
-            v8 = operand(vu1v::mul(v3, b2x));                               // 0d60 MULx vf8
-            v9 = operand(vu1v::mul(v4, b2y));                               // 0d68 MULy vf9
-            v10 = operand(vu1v::mul(v5, b2z));                              // 0d70 MULz vf10
-            r.vi[2] = static_cast<int16_t>(r.vi[2] << 4);                   // 0d60..0d78 IADD vi2, vi2, vi2 (x4)
-            lo0 = vu1v::min(operand(v8), zero);
-            lo1 = vu1v::min(operand(v9), zero);
-            lo2 = vu1v::min(operand(v10), zero);
-            hi0 = vu1v::max(operand(v8), zero);
-            hi1 = vu1v::max(operand(v9), zero);
-            hi2 = vu1v::max(operand(v10), zero);
-            const vu1v::V base = operand(vu1v::mul(operand(v7), one));      // 0db0 / 0dd0 MULAw acc = vf7
-            loadFour(m0, m1, m2, m3);                                       // | LQI vf3..vf6 (next set)
-            acc = fused<0xFu, false>(operand(base), operand(lo0), one);     // 0db8 MADDAw
-            acc = fused<0xFu, false>(operand(acc), operand(lo1), one);      // 0dc0 MADDAw
-            v17 = fused<0xFu, false>(operand(acc), operand(lo2), one);      // 0dc8 MADDw vf17 (most negative corner)
-            acc = fused<0xFu, false>(operand(base), operand(hi0), one);     // 0dd8 MADDAw
-            acc = fused<0xFu, false>(operand(acc), operand(hi1), one);      // 0de0 MADDAw
-            v18 = fused<0xFu, false>(operand(acc), operand(hi2), one);      // 0de8 MADDw vf18 (most positive corner)
-            r.vi[6] = static_cast<int16_t>(r.vi[5] & signFlags(v17));       // 0de8 FMAND: flags of 0dc8 (4 pairs earlier)
-            r.vi[1] = static_cast<int16_t>(r.vi[1] | r.vi[6]);              // 0df0 IOR
-            r.vi[3] = static_cast<int16_t>(r.vi[3] - 1);                    // 0df8 ISUBIU
-            r.vi[7] = static_cast<int16_t>(r.vi[5] & signFlags(v18));       // 0e08 FMAND: flags of 0de8
-            r.vi[2] = static_cast<int16_t>(r.vi[2] | r.vi[7]);              // 0e18 IOR (delay slot of 0e10 IBNE)
-        } while (r.vi[3] != 0);
-        store<0xFu>(r.vf[3], m0); store<0xFu>(r.vf[4], m1); store<0xFu>(r.vf[5], m2); store<0xFu>(r.vf[6], m3);
-        store<0xFu>(r.vf[7], v7); store<0xFu>(r.vf[8], v8); store<0xFu>(r.vf[9], v9); store<0xFu>(r.vf[10], v10);
-        store<0xFu>(r.vf[11], lo0); store<0xFu>(r.vf[12], lo1); store<0xFu>(r.vf[13], lo2);
-        store<0xFu>(r.vf[14], hi0); store<0xFu>(r.vf[15], hi1); store<0xFu>(r.vf[16], hi2);
-        store<0xFu>(r.vf[17], v17); store<0xFu>(r.vf[18], v18);
-        store<0xFu>(r.acc, acc);
+            acc = operand(vu1v::mul(v3, b1x));
+            acc = fused<0xFu, false>(acc, v4, b1y);
+            acc = fused<0xFu, false>(acc, v5, b1z);
+            v7 = fused<0xFu, false>(acc, operand(m3), one);
+            v8 = operand(vu1v::mul(v3, b2x));
+            v9 = operand(vu1v::mul(v4, b2y));
+            v10 = operand(vu1v::mul(v5, b2z));
+            vi2 = static_cast<uint16_t>(vi2 << 4);
+            lo0 = vu1v::min(v8, zero);
+            lo1 = vu1v::min(v9, zero);
+            lo2 = vu1v::min(v10, zero);
+            hi0 = vu1v::max(v8, zero);
+            hi1 = vu1v::max(v9, zero);
+            hi2 = vu1v::max(v10, zero);
+            const vu1v::V base = vu1v::mul(v7, one);
+            loadFour(m0, m1, m2, m3);
+            acc = fused<0xFu, false>(base, lo0, one);
+            acc = fused<0xFu, false>(acc, lo1, one);
+            v17 = fused<0xFu, false>(acc, lo2, one);
+            acc = fused<0xFu, false>(base, hi0, one);
+            acc = fused<0xFu, false>(acc, hi1, one);
+            v18 = fused<0xFu, false>(acc, hi2, one);
+            vi6 = static_cast<int16_t>(vi5 & signFlags(v17));
+            vi1 = static_cast<uint16_t>(vi1 | static_cast<uint16_t>(vi6));
+            vi3 = static_cast<int16_t>(vi3 - 1);
+            vi7 = static_cast<int16_t>(vi5 & signFlags(v18));
+            vi2 = static_cast<uint16_t>(vi2 | static_cast<uint16_t>(vi7));
+        } while (vi3 != 0);
+        outVi1 = static_cast<uint32_t>(vi1) >> 4;
+        outVi2 = static_cast<uint32_t>(vi2) >> 4;
+        if (regSink)
+        {
+            store<0xFu>(regSink->vf[31], zero);
+            store<0x7u>(regSink->vf[2], vf2);
+            store<0xFu>(regSink->vf[3], m0); store<0xFu>(regSink->vf[4], m1);
+            store<0xFu>(regSink->vf[5], m2); store<0xFu>(regSink->vf[6], m3);
+            store<0xFu>(regSink->vf[7], v7); store<0xFu>(regSink->vf[8], v8);
+            store<0xFu>(regSink->vf[9], v9); store<0xFu>(regSink->vf[10], v10);
+            store<0xFu>(regSink->vf[11], lo0); store<0xFu>(regSink->vf[12], lo1); store<0xFu>(regSink->vf[13], lo2);
+            store<0xFu>(regSink->vf[14], hi0); store<0xFu>(regSink->vf[15], hi1); store<0xFu>(regSink->vf[16], hi2);
+            store<0xFu>(regSink->vf[17], v17); store<0xFu>(regSink->vf[18], v18);
+            store<0xFu>(regSink->acc, acc);
+            regSink->vi[1] = static_cast<int16_t>(vi1);
+            regSink->vi[2] = static_cast<int16_t>(vi2);
+            regSink->vi[3] = 0;
+            regSink->vi[4] = static_cast<int16_t>(vi4);
+            regSink->vi[5] = vi5;
+            regSink->vi[6] = vi6;
+            regSink->vi[7] = vi7;
+        }
+    }
+
+    // VU0 0x0CF8: sector box vs three plane sets (FUN_002F7528 via FUN_0030C8D4).
+    void boxClip(R5900Context *ctx, uint8_t *data, uint32_t size)
+    {
+        Vu0Regs r;
+        loadRegs(ctx, r);
+        uint32_t dummy1 = 0, dummy2 = 0;
+        boxClipCore(data, size, static_cast<uint16_t>(r.vi[15]), _mm_loadu_ps(r.vf[1]), _mm_loadu_ps(r.vf[2]), dummy1, dummy2, &r);
         storeRegs(r, ctx);
     }
 
-    // VU0 0x0C10: a sphere against three plane sets (the sphere variant of boxClip). In: vf1 = centre (xyz) and
-    // radius (w), vi15 = VU address of the matrices (at vi15+24). Out: vi1 / vi2 = per set the sign flags of
-    // radius - distance / distance + radius (4 bits each, shifted in by 4 per set). 18.8k calls / 5 s while driving.
+    // Shared core for 0x0C10 (sphereClip) and direct host clip fast-path (when regSink == nullptr).
+    void sphereClipCore(const uint8_t *data, uint32_t size, uint16_t vi15, const __m128 &vf1In, uint32_t &outVi1,
+                        uint32_t &outVi2, Vu0Regs *regSink)
+    {
+        uint16_t vi4 = static_cast<uint16_t>(vi15 + 24);
+        const vu1v::V one = splat(1.0f);
+        alignas(16) float vf1Arr[4];
+        const vu1v::V vf1 = vu1v::operand(vf1In);
+        _mm_store_ps(vf1Arr, vf1);
+        const vu1v::V b1x = splat(vf1Arr[0]), b1y = splat(vf1Arr[1]), b1z = splat(vf1Arr[2]), rad = splat(vf1Arr[3]);
+        uint16_t vi1 = 0, vi2 = 0;
+        int16_t vi3 = 3, vi6 = 0;
+        const int16_t vi5 = 240;
+        vu1v::V m0{}, m1{}, m2{}, m3{}, v6{}, v7{}, v8{}, acc{};
+        do
+        {
+            const uint32_t addr = (static_cast<uint32_t>(vi4) * 16u) & (size - 1u);
+            if (addr + 64u <= size)
+            {
+                m0 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + addr)));
+                m1 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + addr + 16u)));
+                m2 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + addr + 32u)));
+                m3 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + addr + 48u)));
+                vi4 = static_cast<uint16_t>(vi4 + 4);
+            }
+            else
+            {
+                auto loadOne = [&]() -> vu1v::V {
+                    const uint32_t a = (static_cast<uint32_t>(vi4) * 16u) & (size - 1u);
+                    vi4 = static_cast<uint16_t>(vi4 + 1);
+                    return operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + a)));
+                };
+                m0 = loadOne();
+                m1 = loadOne();
+                m2 = loadOne();
+                m3 = loadOne();
+            }
+            vi1 = static_cast<uint16_t>(vi1 << 4);
+            acc = operand(vu1v::mul(m0, b1x));
+            acc = fused<0xFu, false>(operand(acc), m1, b1y);
+            acc = fused<0xFu, false>(operand(acc), m2, b1z);
+            v6 = fused<0xFu, false>(operand(acc), m3, one);
+            vi2 = static_cast<uint16_t>(vi2 << 4);
+            acc = operand(vu1v::mul(one, rad));
+            v7 = fused<0xFu, true>(operand(acc), operand(v6), one);
+            acc = operand(vu1v::mul(v6, one));
+            v8 = fused<0xFu, false>(operand(acc), one, rad);
+            vi6 = static_cast<int16_t>(vi5 & signFlags(v7));
+            vi1 = static_cast<uint16_t>(vi1 | static_cast<uint16_t>(vi6));
+            vi3 = static_cast<int16_t>(vi3 - 1);
+            vi6 = static_cast<int16_t>(vi5 & signFlags(v8));
+            vi2 = static_cast<uint16_t>(vi2 | static_cast<uint16_t>(vi6));
+        } while (vi3 != 0);
+        outVi1 = static_cast<uint32_t>(vi1) >> 4;
+        outVi2 = static_cast<uint32_t>(vi2) >> 4;
+        if (regSink)
+        {
+            store<0xFu>(regSink->vf[31], one);
+            store<0xFu>(regSink->vf[2], m0); store<0xFu>(regSink->vf[3], m1);
+            store<0xFu>(regSink->vf[4], m2); store<0xFu>(regSink->vf[5], m3);
+            store<0xFu>(regSink->vf[6], v6); store<0xFu>(regSink->vf[7], v7); store<0xFu>(regSink->vf[8], v8);
+            store<0xFu>(regSink->acc, acc);
+            regSink->vi[1] = static_cast<int16_t>(vi1);
+            regSink->vi[2] = static_cast<int16_t>(vi2);
+            regSink->vi[3] = 0;
+            regSink->vi[4] = static_cast<int16_t>(vi4);
+            regSink->vi[5] = vi5;
+            regSink->vi[6] = vi6;
+        }
+    }
+
+    // VU0 0x0C10: a sphere against three plane sets (the sphere variant of boxClip).
     void sphereClip(R5900Context *ctx, uint8_t *data, uint32_t size)
     {
         Vu0Regs r;
         loadRegs(ctx, r);
-        r.vi[4] = static_cast<int16_t>(r.vi[15] + 24);                     // 0c10 IADDIU vi4, vi15, 24
-        store<0xFu>(r.vf[31], mulBc(r.vf[0], r.vf[0], 0));                 // 0c18 MULx vf31, vf0, vf0x | IADD vi1 = 0
-        r.vi[1] = 0;
-        store<0xFu>(r.vf[31], operand(vu1v::add(operand(load(r.vf[31])), splat(vu1fast::operand(r.vf[0][3]))))); // 0c20 ADDw vf31 (= 1) | vi2 = 0
-        r.vi[2] = 0;
-        r.vi[3] = 3;                                                        // 0c28
-        r.vi[5] = 240;                                                      // 0c30
-        do
-        {
-            lqi(r, 2, 4, data, size);                                       // 0c38..0c50
-            lqi(r, 3, 4, data, size);
-            lqi(r, 4, 4, data, size);
-            lqi(r, 5, 4, data, size);
-            r.vi[1] = static_cast<int16_t>(r.vi[1] << 4);                   // 0c58..0c70 IADD vi1, vi1, vi1 (x4)
-            store<0xFu>(r.acc, mulBc(r.vf[2], r.vf[1], 0));                 // 0c58 MULAx
-            store<0xFu>(r.acc, maddBc(r.acc, r.vf[3], r.vf[1], 1));         // 0c60 MADDAy
-            store<0xFu>(r.acc, maddBc(r.acc, r.vf[4], r.vf[1], 2));         // 0c68 MADDAz
-            store<0xFu>(r.vf[6], maddBc(r.acc, r.vf[5], r.vf[0], 3));       // 0c70 MADDw vf6 = distances
-            r.vi[2] = static_cast<int16_t>(r.vi[2] << 4);                   // 0c78..0c90 IADD vi2, vi2, vi2 (x4)
-            store<0xFu>(r.acc, mulBc(r.vf[31], r.vf[1], 3));                // 0c78 MULAw acc = radius
-            store<0xFu>(r.vf[7], fused<0xFu, true>(operand(load(r.acc)), operand(load(r.vf[6])), splat(vu1fast::operand(r.vf[0][3])))); // 0c80 MSUBw vf7
-            store<0xFu>(r.acc, mulBc(r.vf[6], r.vf[0], 3));                 // 0c98 MULAw acc = vf6
-            store<0xFu>(r.vf[8], maddBc(r.acc, r.vf[31], r.vf[1], 3));      // 0ca0 MADDw vf8 = vf6 + radius
-            r.vi[6] = static_cast<int16_t>(r.vi[5] & signFlags(r.vf[7]));   // 0ca0 FMAND: flags of 0c80 (4 pairs earlier)
-            r.vi[1] = static_cast<int16_t>(r.vi[1] | r.vi[6]);              // 0ca8 IOR
-            r.vi[3] = static_cast<int16_t>(r.vi[3] - 1);                    // 0cb0 ISUBIU
-            r.vi[6] = static_cast<int16_t>(r.vi[5] & signFlags(r.vf[8]));   // 0cc0 FMAND: flags of 0ca0
-            r.vi[2] = static_cast<int16_t>(r.vi[2] | r.vi[6]);              // 0cd0 IOR (delay slot of 0cc8 IBNE)
-        } while (r.vi[3] != 0);
+        uint32_t dummy1 = 0, dummy2 = 0;
+        sphereClipCore(data, size, static_cast<uint16_t>(r.vi[15]), _mm_loadu_ps(r.vf[1]), dummy1, dummy2, &r);
         storeRegs(r, ctx);
     }
 
@@ -232,87 +276,103 @@ namespace
         }
     }
 
-    // VU0 0x0EB8: three 4x4 matrix products. In: vf1..vf4 = vectors, vi15 = VU address; matrices at vi15+12,
-    // results to vi15+24 (12 quadwords). 0x0E98 runs the same loop on the matrices at vi15 into vi15+12.
-    void matrixTimes3From(R5900Context *ctx, uint8_t *data, uint32_t size, int16_t from, int16_t to)
+    // Shared core for 0x0EB8 / 0x0E98 (three 4x4 matrix products).
+    void matrixTimes3Core(uint8_t *data, uint32_t size, uint16_t vi15, int16_t from, int16_t to, const __m128 vfIn[4],
+                          Vu0Regs *regSink)
     {
-        Vu0Regs r;
-        loadRegs(ctx, r);
-        r.vi[1] = static_cast<int16_t>(r.vi[15] + from);                    // 0eb8 / 0e98
-        r.vi[2] = static_cast<int16_t>(r.vi[15] + to);                      // 0ec0 / 0ea0
-        r.vi[3] = 3;                                                        // 0ec8 / 0eb0 (delay slot of 0ea8 B)
-        // [perf] the same operations as mulBc / maddBc, with what repeats taken out of the loop: the inputs vf1..vf4
-        // (not written here) as cleaned broadcasts once per call, each matrix row cleaned once per matrix, ACC kept in
-        // a register (still cleaned as an operand each time) and stored once at the end (bit-identical:
-        // PS2X_VU0_VERIFY=1; PERFORMANCE.md 22)
+        uint16_t vi1 = static_cast<uint16_t>(vi15 + from);
+        uint16_t vi2 = static_cast<uint16_t>(vi15 + to);
+        int16_t vi3 = 3;
         vu1v::V in[4][4];
         for (int v = 0; v < 4; ++v)
-            for (int c = 0; c < 4; ++c)
-                in[v][c] = splat(vu1fast::operand(r.vf[1 + v][c]));
-        vu1v::V acc = load(r.acc);
+        {
+            const vu1v::V vOp = operand(vfIn[v]);
+            in[v][0] = _mm_shuffle_ps(vOp, vOp, _MM_SHUFFLE(0, 0, 0, 0));
+            in[v][1] = _mm_shuffle_ps(vOp, vOp, _MM_SHUFFLE(1, 1, 1, 1));
+            in[v][2] = _mm_shuffle_ps(vOp, vOp, _MM_SHUFFLE(2, 2, 2, 2));
+            in[v][3] = _mm_shuffle_ps(vOp, vOp, _MM_SHUFFLE(3, 3, 3, 3));
+        }
+        vu1v::V acc{};
         vu1v::V m0{}, m1{}, m2{}, m3{}, o0{}, o1{}, o2{}, o3{};
         do
         {
-            const uint32_t a = (static_cast<uint32_t>(static_cast<uint16_t>(r.vi[1])) * 16u) & (size - 1u);
+            const uint32_t a = (static_cast<uint32_t>(vi1) * 16u) & (size - 1u);
             if (a + 64u <= size)
             {
                 m0 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + a)));
                 m1 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + a + 16u)));
                 m2 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + a + 32u)));
                 m3 = operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + a + 48u)));
-                r.vi[1] = static_cast<int16_t>(r.vi[1] + 4);
+                vi1 = static_cast<uint16_t>(vi1 + 4);
             }
             else
             {
-                lqi(r, 5, 1, data, size);
-                lqi(r, 6, 1, data, size);
-                lqi(r, 7, 1, data, size);
-                lqi(r, 8, 1, data, size);
-                m0 = operand(load(r.vf[5]));
-                m1 = operand(load(r.vf[6]));
-                m2 = operand(load(r.vf[7]));
-                m3 = operand(load(r.vf[8]));
+                auto loadOne = [&]() -> vu1v::V {
+                    const uint32_t p = (static_cast<uint32_t>(vi1) * 16u) & (size - 1u);
+                    vi1 = static_cast<uint16_t>(vi1 + 1);
+                    return operand(_mm_loadu_ps(reinterpret_cast<const float *>(data + p)));
+                };
+                m0 = loadOne();
+                m1 = loadOne();
+                m2 = loadOne();
+                m3 = loadOne();
             }
             vu1v::V out[4];
-            for (int v = 0; v < 4; ++v) // 0ef0..0f68: vf13+v = M * vf(1+v)
+            for (int v = 0; v < 4; ++v)
             {
-                acc = operand(vu1v::mul(m0, in[v][0]));                     // MULAx
-                acc = fused<0xFu, false>(operand(acc), m1, in[v][1]);       // MADDAy
-                acc = fused<0xFu, false>(operand(acc), m2, in[v][2]);       // MADDAz
-                out[v] = fused<0xFu, false>(operand(acc), m3, in[v][3]);    // MADDw
+                acc = operand(vu1v::mul(m0, in[v][0]));
+                acc = fused<0xFu, false>(acc, m1, in[v][1]);
+                acc = fused<0xFu, false>(acc, m2, in[v][2]);
+                out[v] = fused<0xFu, false>(acc, m3, in[v][3]);
             }
             o0 = out[0], o1 = out[1], o2 = out[2], o3 = out[3];
-            r.vi[3] = static_cast<int16_t>(r.vi[3] - 1);                    // 0f68 ISUBIU
-            const uint32_t dst = (static_cast<uint32_t>(static_cast<uint16_t>(r.vi[2])) * 16u) & (size - 1u);
+            vi3 = static_cast<int16_t>(vi3 - 1);
+            const uint32_t dst = (static_cast<uint32_t>(vi2) * 16u) & (size - 1u);
             if (dst + 64u <= size)
             {
                 _mm_storeu_ps(reinterpret_cast<float *>(data + dst), o0);
                 _mm_storeu_ps(reinterpret_cast<float *>(data + dst + 16u), o1);
                 _mm_storeu_ps(reinterpret_cast<float *>(data + dst + 32u), o2);
                 _mm_storeu_ps(reinterpret_cast<float *>(data + dst + 48u), o3);
-                r.vi[2] = static_cast<int16_t>(r.vi[2] + 4);
+                vi2 = static_cast<uint16_t>(vi2 + 4);
             }
             else
             {
-                store<0xFu>(r.vf[13], o0);
-                store<0xFu>(r.vf[14], o1);
-                store<0xFu>(r.vf[15], o2);
-                store<0xFu>(r.vf[16], o3);
-                sqi(r, 13, 2, data, size);
-                sqi(r, 14, 2, data, size);
-                sqi(r, 15, 2, data, size);
-                sqi(r, 16, 2, data, size);
+                auto storeOne = [&](vu1v::V val) {
+                    const uint32_t p = (static_cast<uint32_t>(vi2) * 16u) & (size - 1u);
+                    vi2 = static_cast<uint16_t>(vi2 + 1);
+                    _mm_storeu_ps(reinterpret_cast<float *>(data + p), val);
+                };
+                storeOne(o0);
+                storeOne(o1);
+                storeOne(o2);
+                storeOne(o3);
             }
-        } while (r.vi[3] != 0);
-        store<0xFu>(r.vf[5], m0);
-        store<0xFu>(r.vf[6], m1);
-        store<0xFu>(r.vf[7], m2);
-        store<0xFu>(r.vf[8], m3);
-        store<0xFu>(r.vf[13], o0);
-        store<0xFu>(r.vf[14], o1);
-        store<0xFu>(r.vf[15], o2);
-        store<0xFu>(r.vf[16], o3);
-        store<0xFu>(r.acc, acc);
+        } while (vi3 != 0);
+        if (regSink)
+        {
+            store<0xFu>(regSink->vf[5], m0);
+            store<0xFu>(regSink->vf[6], m1);
+            store<0xFu>(regSink->vf[7], m2);
+            store<0xFu>(regSink->vf[8], m3);
+            store<0xFu>(regSink->vf[13], o0);
+            store<0xFu>(regSink->vf[14], o1);
+            store<0xFu>(regSink->vf[15], o2);
+            store<0xFu>(regSink->vf[16], o3);
+            store<0xFu>(regSink->acc, acc);
+            regSink->vi[1] = static_cast<int16_t>(vi1);
+            regSink->vi[2] = static_cast<int16_t>(vi2);
+            regSink->vi[3] = 0;
+        }
+    }
+
+    void matrixTimes3From(R5900Context *ctx, uint8_t *data, uint32_t size, int16_t from, int16_t to)
+    {
+        Vu0Regs r;
+        loadRegs(ctx, r);
+        const __m128 vfIn[4] = {
+            _mm_loadu_ps(r.vf[1]), _mm_loadu_ps(r.vf[2]), _mm_loadu_ps(r.vf[3]), _mm_loadu_ps(r.vf[4])};
+        matrixTimes3Core(data, size, static_cast<uint16_t>(r.vi[15]), from, to, vfIn, &r);
         storeRegs(r, ctx);
     }
 
@@ -834,5 +894,37 @@ namespace vcs::col
         outNorm = _mm_loadu_ps(vf[2]);
         outT = vf[3][0];
         return true;
+    }
+}
+
+namespace vcs::vu0clip
+{
+    bool codeMatches(const uint8_t *vu0Code) noexcept
+    {
+        if (!vu0Code)
+            return false;
+        return ps2Vu0CodeHash(vu0Code + 0x0CF8u, 0x138u) == 0x3679405981306074ull &&
+               ps2Vu0CodeHash(vu0Code + 0x0EB8u, 0x0F0u) == 0xEA4DCB2F62C1EC30ull &&
+               ps2Vu0CodeHash(vu0Code + 0x0C10u, 0x0D8u) == 0x29291AE3B92E1ED5ull &&
+               ps2Vu0CodeHash(vu0Code + 0x0E98u, 0x110u) == 0xD8B903EF47C24DF7ull &&
+               ps2Vu0CodeHash(vu0Code + 0x0E30u, 0x068u) == 0x0EAEDF438E869B5Bull;
+    }
+
+    void matrixTimes3Fast(uint8_t *vu0Data, uint32_t vu0DataSize, uint16_t vi15, int16_t from, int16_t to,
+                          const __m128 vfIn[4]) noexcept
+    {
+        matrixTimes3Core(vu0Data, vu0DataSize, vi15, from, to, vfIn, nullptr);
+    }
+
+    void boxClipFast(const uint8_t *vu0Data, uint32_t vu0DataSize, uint16_t vi15, const __m128 &boxMin,
+                     const __m128 &boxMax, uint32_t &outVi1, uint32_t &outVi2) noexcept
+    {
+        boxClipCore(vu0Data, vu0DataSize, vi15, boxMin, boxMax, outVi1, outVi2, nullptr);
+    }
+
+    void sphereClipFast(const uint8_t *vu0Data, uint32_t vu0DataSize, uint16_t vi15, const __m128 &sphere,
+                        uint32_t &outVi1, uint32_t &outVi2) noexcept
+    {
+        sphereClipCore(vu0Data, vu0DataSize, vi15, sphere, outVi1, outVi2, nullptr);
     }
 }

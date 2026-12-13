@@ -292,6 +292,15 @@ static bool atePrune()
     return on;
 }
 
+static bool earlyStochasticEnabled()
+{
+    static const bool on = [] {
+        const char *e = std::getenv("PS2X_HW_EARLY_STOCHASTIC");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 static uint8_t computeMinAlpha(const std::vector<uint32_t> &pixels)
 {
     if (pixels.empty())
@@ -543,13 +552,14 @@ namespace
                                             // minifying copy into a filtered target (gsHwSetTargetFilter, markFiltered)
         uint8_t filterX4, filterY4;         // [gta-recomp] rtFull 2: one target pixel's footprint in source texels, x4
         uint16_t filterU, filterV;          // [gta-recomp] rtFull 2: the source's extent the copy reads (texels)
-        uint16_t filterSpare;               // (no padding: HwState is compared bytewise)
+        uint8_t zFar, filterSpare;          // [sa] zFar: every vertex at far plane (no padding: HwState is compared bytewise)
         uint16_t tw, th, minu, maxu, minv, maxv;
         uint32_t rtFbp;
         uint16_t rtOx, rtOy;
         uint64_t texKey;
     };
     static_assert(std::is_trivially_copyable_v<HwState>);
+    static_assert(sizeof(HwState) == 96u);
 
     enum class CmdType : uint8_t
     {
@@ -1270,7 +1280,7 @@ namespace
         int32_t blendCPremul[4];
         float fogColor[4];
         float filterSize[4]; // [gta-recomp] a filtered read (sampleRtFiltered): footprint xy, source size zw (texels)
-        float filterDest[4]; // [gta-recomp] ... and the target's own scale xy (only its pixels a texel read takes are filtered)
+        float filterDest[4]; // [gta-recomp] xy: target scale; z: cutoutTwoPass ref; [sa] w: shadowZBias
     };
 
     struct QuadConstants // render/shaders/gs_util.hlsl, cbuffer Quad
@@ -1297,8 +1307,50 @@ namespace
         rhi::BlendFactor src = rhi::BlendFactor::One;
         rhi::BlendFactor dst = rhi::BlendFactor::Zero;
         rhi::BlendOp op = rhi::BlendOp::Add;
-        int premul = 0; // 0: none, 1: rgb *= C, 2: rgb *= 1 + C
+        int premul = 0; // 0: none, 1: rgb *= C, 2: rgb *= 1 + C, 3: rgb = C, 4: rgb *= C/(1+C), 5: rgb = C * 2Cs
+        bool pre = false; // [sa] a first pass Cd*(1+C) (premul 3, DstColor), then this blend: (Cd-Cs)*C + Cd
+        bool post = false; // [sa] this blend, then Cd*(1+C): VCS_DARKEN_EXACT>=2
+        rhi::BlendFactor srcAlpha = rhi::BlendFactor::One;
+        rhi::BlendFactor dstAlpha = rhi::BlendFactor::Zero;
+        bool cInAlpha = false; // the shader writes C into o0.a (DUAL_SOURCE=2 pixel shader)
+        bool constant = false; // the blend uses the blend constant (singleSourceConstant)
     };
+
+    inline bool usesSrc1(const GsBlend &b)
+    {
+        auto src1 = [](rhi::BlendFactor f) { return f == rhi::BlendFactor::Src1Alpha || f == rhi::BlendFactor::InvSrc1Alpha; };
+        return b.enable && (src1(b.src) || src1(b.dst));
+    }
+
+    // [sa] Single-source fallback when dual-source blending is absent (PS2X_NO_DUAL_SOURCE=1).
+    void toSingleSource(GsBlend &b, int bc)
+    {
+        if (!usesSrc1(b))
+            return;
+        using F = rhi::BlendFactor;
+        const bool as = bc == 0;
+        auto map = [as](F f) {
+            if (f == F::Src1Alpha) return as ? F::SrcAlpha : F::Constant;
+            if (f == F::InvSrc1Alpha) return as ? F::InvSrcAlpha : F::InvConstant;
+            return f;
+        };
+        b.src = map(b.src);
+        b.dst = map(b.dst);
+        b.constant = true;
+        if (as)
+        {
+            b.cInAlpha = true;
+            b.srcAlpha = F::Constant;
+            b.dstAlpha = F::Zero;
+        }
+    }
+
+    void singleSourceConstant(int bc, uint32_t fix, float rgba[4])
+    {
+        const float c = bc == 2 ? std::min(static_cast<float>(fix) / 128.0f, 1.0f) : 1.0f;
+        rgba[0] = rgba[1] = rgba[2] = c;
+        rgba[3] = 128.0f / 255.0f;
+    }
 
     bool gsBlend(const HwState &s, GsBlend &b)
     {
@@ -1333,6 +1385,24 @@ namespace
         else if (A == 1 && B == 0)
         {
             if (D == 0) { src = F::InvSrc1Alpha; dst = F::Src1Alpha; } // Cs*(1-C) + Cd*C
+            else if (D == 1)
+            {
+                // [sa] (Cd-Cs)*C + Cd = Cd*(1+C) - Cs*C: 1 = Cd*(1+C) pre-pass then -Cs*C; 2 = post; 0 = Cd-Cs*C; -1 = off.
+                static const int exact = [] { const char *e = std::getenv("VCS_DARKEN_EXACT"); return e ? std::atoi(e) : 1; }();
+                if (exact < 0)
+                    return false;
+                if (exact >= 2)
+                {
+                    b.post = true;
+                    b.premul = 4; // rgb *= C / (1+C)
+                    op = O::ReverseSubtract; src = F::One; dst = F::One;
+                }
+                else
+                {
+                    b.pre = exact == 1;
+                    op = O::ReverseSubtract; src = F::Src1Alpha; dst = F::One;
+                }
+            }
             else return false;
         }
         else if (A == 2 && B == 0)
@@ -1351,6 +1421,17 @@ namespace
         {
             if (D == 0) { src = F::One; dst = F::Src1Alpha; }  // Cs + Cd*C
             else if (D == 2) { src = F::Zero; dst = F::Src1Alpha; } // Cd*C
+            else if (D == 1)
+            {
+                // [sa] Cd*(1+C): 0 = unblended, 1 = Cd, 2 = Cd + Cs*C, 3 (default) = Cd*(1+C) via DstColor, 4 = modulated
+                static const int mode = [] { const char *e = std::getenv("VCS_GRAIN_BLEND"); return e ? std::atoi(e) : 3; }();
+                if (mode == 0)
+                    return false;
+                if (mode == 3) { b.premul = 3; src = F::DstColor; dst = F::One; }
+                else if (mode == 4) { b.premul = 5; src = F::DstColor; dst = F::One; }
+                else if (mode == 1) { src = F::Zero; dst = F::One; }
+                else { b.premul = 1; src = F::One; dst = F::One; }
+            }
             else return false;
         }
         else
@@ -1479,6 +1560,12 @@ namespace
             }
             m_ready = m_drawCb && m_quadCb && m_worldCb && m_point && m_linear && m_linearRepeat && m_blit && m_fillColor &&
                       m_fillDepth;
+            const char *noDual = std::getenv("PS2X_NO_DUAL_SOURCE");
+            const bool forced = noDual && *noDual && *noDual != '0';
+            m_dualSource = m_dev.dualSourceBlend() && !forced;
+            if (!m_dualSource)
+                std::fprintf(stderr, "[gs-hw] blend path: single-source (%s; As > 0x80 stored as 0x80 where C = As)\n",
+                             forced ? "PS2X_NO_DUAL_SOURCE=1" : "the GPU has no dual-source blend");
             if (m_ready && gpuDrivenWorld(m_dev))
                 initWorldArena();
         }
@@ -1783,7 +1870,16 @@ namespace
                                       static_cast<unsigned long long>(ds.tme ? ds.texKey : 0u), ds.tw, ds.th);
                         m_dev.pushMarker(name);
                     }
-                    draw(ds, f.draws[c.index].first, f.draws[c.index].count, nullptr, nullptr, f.draws[c.index].minVertAlpha);
+                    // [sa] Self-feedback sprite chains (downsample / radiosity): split per 6-vertex sprite so each reads earlier sprites.
+                    static const bool fbSplit = [] { const char *e = std::getenv("VCS_FEEDBACK_SPLIT"); return !(e && e[0] == '0'); }();
+                    const DrawCmd &dc = f.draws[c.index];
+                    if (fbSplit && ds.tme && ds.texIsRt && ds.rtFbp == ds.fbp && dc.count > 6u && dc.count % 6u == 0u)
+                    {
+                        for (uint32_t k = 0; k < dc.count; k += 6u)
+                            draw(ds, dc.first + k, 6u, nullptr, nullptr, dc.minVertAlpha);
+                    }
+                    else
+                        draw(ds, dc.first, dc.count, nullptr, nullptr, dc.minVertAlpha);
                     if (timed)
                     {
                         endPass();
@@ -1893,8 +1989,8 @@ namespace
                         {
                             ++m_arenaFallbackDraws;
                             const uint8_t reason =
-                                (arenaCmd && arenaCmd->fallbackReason < 7u) ? arenaCmd->fallbackReason
-                                : (c.index < m_preparedArenaCmds.size() && m_preparedArenaCmds[c.index].fallbackReason < 7u)
+                                (arenaCmd && arenaCmd->fallbackReason < 8u) ? arenaCmd->fallbackReason
+                                : (c.index < m_preparedArenaCmds.size() && m_preparedArenaCmds[c.index].fallbackReason < 8u)
                                     ? m_preparedArenaCmds[c.index].fallbackReason
                                     : (n.transient ? uint8_t(1) : n.s.texIsRt ? uint8_t(2) : uint8_t(0));
                             ++m_arenaFallbackByReason[reason];
@@ -2515,23 +2611,25 @@ namespace
             return forced == 1;
         }
 
-        static uint32_t drawPipelineKey(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite,
+        static uint64_t drawPipelineKey(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite,
                                         uint8_t mode, uint8_t sample, bool bindlessWorld, bool &outDual)
         {
-            outDual = b.enable && (b.src == rhi::BlendFactor::Src1Alpha || b.src == rhi::BlendFactor::InvSrc1Alpha ||
-                                   b.dst == rhi::BlendFactor::Src1Alpha || b.dst == rhi::BlendFactor::InvSrc1Alpha);
-            return (b.enable ? 1u : 0u) | (static_cast<uint32_t>(b.src) << 1) | (static_cast<uint32_t>(b.dst) << 5) |
-                   (static_cast<uint32_t>(b.op) << 9) | (uint32_t(mask & 0xF) << 12) | ((depthTest ? 1u : 0u) << 16) |
-                   ((ztst & 3u) << 17) | ((zwrite ? 1u : 0u) << 19) | (uint32_t(mode & 7u) << 20) | ((outDual ? 1u : 0u) << 23) |
-                   (uint32_t(sample & 7u) << 24) | ((bindlessWorld ? 1u : 0u) << 27);
+            outDual = usesSrc1(b);
+            return (b.enable ? 1ull : 0ull) | (uint64_t(static_cast<uint8_t>(b.src) & 0xFu) << 1) |
+                   (uint64_t(static_cast<uint8_t>(b.dst) & 0xFu) << 5) | (uint64_t(static_cast<uint8_t>(b.op) & 7u) << 9) |
+                   (uint64_t(mask & 0xFu) << 12) | ((depthTest ? 1ull : 0ull) << 16) | (uint64_t(ztst & 3u) << 17) |
+                   ((zwrite ? 1ull : 0ull) << 19) | (uint64_t(mode & 7u) << 20) | ((outDual ? 1ull : 0ull) << 23) |
+                   (uint64_t(sample & 7u) << 24) | ((bindlessWorld ? 1ull : 0ull) << 27) |
+                   ((b.cInAlpha ? 1ull : 0ull) << 28) | (uint64_t(static_cast<uint8_t>(b.srcAlpha) & 0xFu) << 29) |
+                   (uint64_t(static_cast<uint8_t>(b.dstAlpha) & 0xFu) << 33);
         }
 
         rhi::Pipeline &drawPipeline(const GsBlend &b, uint8_t mask, bool depthTest, uint32_t ztst, bool zwrite, uint8_t mode,
                                     uint8_t sample = 0, bool bindlessWorld = false)
         {
             bool dual = false;
-            const uint32_t key = drawPipelineKey(b, mask, depthTest, ztst, zwrite, mode, sample, bindlessWorld, dual);
-            PipeSlot &ps = m_pipeCache[(key ^ (key >> 12)) & 255u];
+            const uint64_t key = drawPipelineKey(b, mask, depthTest, ztst, zwrite, mode, sample, bindlessWorld, dual);
+            PipeSlot &ps = m_pipeCache[(key ^ (key >> 12) ^ (key >> 28)) & 255u];
             if (execCache() && ps.valid && ps.key == key)
                 return *ps.pipe;
             std::unique_ptr<rhi::Pipeline> &p = m_drawPipelines[key];
@@ -2539,9 +2637,10 @@ namespace
             {
                 const render::GsShaders &sh = render::gsShaders(m_dev.backend()); // [gta-recomp] the device's backend (DXBC / SPIR-V)
                 rhi::PipelineDesc d;
+                const uint32_t dualIdx = b.cInAlpha ? 2u : (dual ? 1u : 0u);
                 // [gta-recomp] the pixel shader built for the draw's texture read (drawSampleMode)
                 // [gta-recomp] ... and without the depth output where the rasterised depth does (shaderDepth)
-                d.pixel = (shaderDepth() ? sh.drawPS : sh.drawPSNoDepth)[sample < render::GsShaders::kSampleModes ? sample : 0][dual ? 1 : 0];
+                d.pixel = (shaderDepth() ? sh.drawPS : sh.drawPSNoDepth)[sample < render::GsShaders::kSampleModes ? sample : 0][dualIdx];
                 if (mode == 4 || mode == 5)
                 {
                     // [gta-recomp] native VCS lit model (GSNativeDraw::VcsLit): skinned on the CPU, lit / transformed here;
@@ -2560,7 +2659,7 @@ namespace
                 {
                     // [gta-recomp] M2 GPU-driven WorldArena bindless pipeline (Set 1 textures/samplers + CHUNK_ID stream)
                     d.vertex = sh.worldArenaVS;
-                    d.pixel = sh.worldArenaPS[dual ? 1 : 0][shaderDepth() ? 1 : 0];
+                    d.pixel = sh.worldArenaPS[sample < render::GsShaders::kSampleModes ? sample : 0][dualIdx][shaderDepth() ? 1 : 0];
                     d.attributes = {
                         {"POSITION", 0, rhi::VertexFormat::Float3, 0, 0, false},
                         {"TEXCOORD", 0, rhi::VertexFormat::Float3, 12, 0, false},
@@ -2602,8 +2701,8 @@ namespace
                 d.blend.srcColor = b.src;
                 d.blend.dstColor = b.dst;
                 d.blend.colorOp = b.op;
-                d.blend.srcAlpha = rhi::BlendFactor::One;
-                d.blend.dstAlpha = rhi::BlendFactor::Zero;
+                d.blend.srcAlpha = b.srcAlpha;
+                d.blend.dstAlpha = b.dstAlpha;
                 d.blend.writeMask = mask;
                 d.depth.test = depthTest;
                 d.depth.write = depthTest && zwrite;
@@ -2615,7 +2714,8 @@ namespace
                 // use mid-game is a main-thread stall)
                 static const bool logPipelines = std::getenv("PS2X_HW_LOG_PIPELINES") != nullptr;
                 if (logPipelines)
-                    std::fprintf(stderr, "[gs-hw] pipeline %08x (sample %u, mode %u) made in %.2f ms, %zu so far\n", key, sample, mode,
+                    std::fprintf(stderr, "[gs-hw] pipeline %016llx (sample %u, mode %u) made in %.2f ms, %zu so far\n",
+                                 static_cast<unsigned long long>(key), sample, mode,
                                  std::chrono::duration<double, std::milli>(ps2x::hostNow() - made).count(),
                                  m_drawPipelines.size());
             }
@@ -3458,6 +3558,9 @@ namespace
             bool depthOn = false;
             uint32_t ztst = 0;
             bool zwrite = false;
+            uint8_t sampleMode = 0;
+            bool orderIndependent = false; // [gta-recomp] zwrite + single-pass + opaque-equivalent alpha (>= 128)
+            uint8_t bc = 0, fix = 0;
         };
         struct PreparedArenaCmd
         {
@@ -3465,7 +3568,7 @@ namespace
             uint32_t indexCount = 0, firstIndex = 0;
             int32_t baseVertex = 0;
             bool skipDegenerate = false;
-            uint8_t fallbackReason = 0; // 1=transient, 2=rt, 3=noMesh, 4=noIdx, 5=noBindless, 6=capFail
+            uint8_t fallbackReason = 0; // 1=transient, 2=rt, 3=noMesh, 4=noIdx, 5=noBindless, 6=capFail, 7=prePost
         };
 
         static bool arenaFallback()
@@ -3482,6 +3585,26 @@ namespace
         {
             static const bool on = !(std::getenv("PS2X_GPU_CULL") && *std::getenv("PS2X_GPU_CULL") == '0');
             return on;
+        }
+        static bool arenaSpecialise()
+        {
+            static const bool on = !(std::getenv("PS2X_HW_ARENA_SPECIALISE") && *std::getenv("PS2X_HW_ARENA_SPECIALISE") == '0');
+            return on;
+        }
+        static bool hizHalfEnabled()
+        {
+            static const bool on = !(std::getenv("PS2X_HIZ_HALF") && *std::getenv("PS2X_HIZ_HALF") == '0');
+            return on;
+        }
+        static uint32_t minIndirectCmds()
+        {
+            static const uint32_t n = [] {
+                if (const char *e = std::getenv("PS2X_HW_INDIRECT_MIN"))
+                    if (const long v = std::atol(e); v >= 4)
+                        return static_cast<uint32_t>(v);
+                return 32u;
+            }();
+            return n;
         }
         static bool texDedupEnabled()
         {
@@ -3686,7 +3809,7 @@ namespace
         void resolveAlphaAndBlend(const HwState &s, rhi::Texture *tex, uint8_t texMinAlpha, bool plainTexture,
                                   const LayerTarget *layer, const LayerTarget *target, const NativeDrawCmd *native,
                                   int meshMinVertA, int minVertAlpha, bool depthOn, DrawConstants &c, GsBlend &b,
-                                  uint8_t &mask, bool &zwrite, bool &ate, uint8_t &afail)
+                                  uint8_t &mask, bool &zwrite, bool &ate, uint8_t &afail, int *outFragMinA = nullptr)
         {
             if (!gsBlend(s, b))
             {
@@ -3705,7 +3828,8 @@ namespace
             zwrite = depthOn && !s.zmsk;
             ate = s.ate != 0u;
             afail = s.afail;
-            if (atePrune() && ate && (s.atst == 5u || s.atst == 6u) && (!s.tme || (tex && !s.texIsRt && !plainTexture)))
+            int knownFragMinA = -1;
+            if (!s.tme || (tex && !s.texIsRt && !plainTexture))
             {
                 const int texMinA = s.tme ? static_cast<int>(texMinAlpha) : 255;
                 int vertMinA = -1;
@@ -3734,8 +3858,10 @@ namespace
                     }
                     if (fragMinA > 255)
                         fragMinA = 255;
-                    if ((s.atst == 5u && fragMinA >= static_cast<int>(s.aref)) ||
-                        (s.atst == 6u && fragMinA > static_cast<int>(s.aref)))
+                    knownFragMinA = fragMinA;
+                    if (atePrune() && ate && (s.atst == 5u || s.atst == 6u) &&
+                        ((s.atst == 5u && fragMinA >= static_cast<int>(s.aref)) ||
+                         (s.atst == 6u && fragMinA > static_cast<int>(s.aref))))
                     {
                         ate = false;
                         afail = 0u;
@@ -3743,6 +3869,8 @@ namespace
                     }
                 }
             }
+            if (outFragMinA)
+                *outFragMinA = knownFragMinA;
             static const bool cutoutTwoPass = [] {
                 const char *e = std::getenv("PS2X_HW_CUTOUT_TWOPASS");
                 return !(e && e[0] == '0');
@@ -3829,9 +3957,18 @@ namespace
                 if (n.s.tme)
                 {
                     texInfo = resolveNonRtTex(n.s.texKey, true);
-                    if (texInfo.tex && texInfo.bindlessSlot == 0u)
+                    static const bool rejectNullTex = [] {
+                        const char *e = std::getenv("PS2X_HW_ARENA_TEX_NULL_FALLBACK");
+                        return !(e && e[0] == '0');
+                    }();
+                    if ((!texInfo.tex && rejectNullTex) || (texInfo.tex && texInfo.bindlessSlot == 0u))
                     {
-                        pc.fallbackReason = 5u; // Set 1 bindless heap full -> safe legacy draw fallback
+                        // [gta-recomp] Null texture or exhausted Set 1 bindless heap -> safe draw fallback instead of slot 0 black dummy.
+                        if (!texInfo.tex)
+                            ++m_arenaFallbackTexNull;
+                        else
+                            ++m_arenaFallbackBindlessFull;
+                        pc.fallbackReason = 5u;
                         continue;
                     }
                 }
@@ -3843,8 +3980,14 @@ namespace
                 GsBlend b{};
                 uint8_t mask = 0u, afail = 0u;
                 bool zwrite = false, ate = false;
+                int fragMinA = -1;
                 resolveAlphaAndBlend(n.s, texInfo.tex, texInfo.minAlpha, false, nullptr, nullptr, &n, am.minVertAlpha, -1,
-                                     depthOn, c, b, mask, zwrite, ate, afail);
+                                     depthOn, c, b, mask, zwrite, ate, afail, &fragMinA);
+                if (b.enable && (b.pre || b.post))
+                {
+                    pc.fallbackReason = 7u;
+                    continue;
+                }
 
                 render::GpuChunkMeta cm{};
                 std::memcpy(cm.boundingSphere, am.boundingSphere, sizeof(cm.boundingSphere));
@@ -3862,17 +4005,30 @@ namespace
                 pc.baseVertex = static_cast<int32_t>(am.vbOffset);
                 pc.firstSub = static_cast<uint32_t>(m_preparedArenaSubs.size());
 
-                auto appendSub = [&](const DrawConstants &subC, const GsBlend &subB, uint8_t subMask, bool subZWrite) {
+                const bool twoPassAfail = (ate && n.s.atst != 1u && afail != 0u);
+                auto appendSub = [&](const DrawConstants &subC, GsBlend subB, uint8_t subMask, bool subZWrite) {
                     const uint32_t chunkId = m_frameChunkBase + static_cast<uint32_t>(m_batchMetaTmp.size());
                     render::GpuWorldConstants wc{};
                     fillWorldConstants(n, subC, wc);
                     m_batchMetaTmp.push_back(cm);
                     m_batchConstTmp.push_back(wc);
-                    m_preparedArenaSubs.push_back({chunkId, am.visSlot, subB, subMask, depthOn, n.s.ztst, subZWrite});
+                    const uint8_t subSample = arenaSpecialise() ? drawSampleMode(subC) : 0u;
+                    const bool blendOpaqueEquiv =
+                        !subB.enable ||
+                        (subB.op == rhi::BlendOp::Add &&
+                         ((subB.src == rhi::BlendFactor::One && subB.dst == rhi::BlendFactor::Zero) ||
+                          (subB.src == rhi::BlendFactor::Src1Alpha && subB.dst == rhi::BlendFactor::InvSrc1Alpha &&
+                           ((n.s.bc == 0u && fragMinA >= 128) || (n.s.bc == 2u && n.s.fix >= 128u)))));
+                    if (!m_dualSource)
+                        toSingleSource(subB, n.s.bc);
+                    const bool orderIndep = !twoPassAfail && subZWrite && blendOpaqueEquiv && ((subMask & 7u) == 7u) &&
+                                            !(subB.constant && n.s.bc != 0u);
+                    m_preparedArenaSubs.push_back(
+                        {chunkId, am.visSlot, subB, subMask, depthOn, n.s.ztst, subZWrite, subSample, orderIndep, n.s.bc, n.s.fix});
                     ++pc.subCount;
                 };
 
-                if (ate && n.s.atst != 1u && afail != 0u)
+                if (twoPassAfail)
                 {
                     appendSub(c, b, mask, zwrite);
                     c.atstArefAfailRt[2] = 1;
@@ -3942,7 +4098,13 @@ namespace
             for (uint32_t si = 0u; si < cmd.subCount; ++si)
             {
                 const ArenaSubDraw &sub = m_preparedArenaSubs[cmd.firstSub + si];
-                m_dev.setPipeline(drawPipeline(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, 0, true));
+                if (sub.blend.constant)
+                {
+                    float k[4];
+                    singleSourceConstant(sub.bc, sub.fix, k);
+                    m_dev.setBlendConstant(k);
+                }
+                m_dev.setPipeline(drawPipeline(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, sub.sampleMode, true));
                 m_dev.setConstants(0, *m_drawCb);
                 m_dev.setGraphicsStorageBuffer(0, m_chunkMetaBuf.get(), 0u, chunkMetaBytes);
                 m_dev.setGraphicsStorageBuffer(1, m_chunkConstBuf.get(), 0u, chunkConstBytes);
@@ -4057,18 +4219,22 @@ namespace
         bool buildHiZPyramid(rhi::Texture &depthTarget)
         {
             endPass();
-            const uint32_t w = depthTarget.desc().width, h = depthTarget.desc().height;
-            if (!w || !h || !ensureHiZTex(w, h))
+            const uint32_t srcW = depthTarget.desc().width, srcH = depthTarget.desc().height;
+            const bool halfHiZ = hizHalfEnabled() && srcW >= 64u && srcH >= 64u;
+            const uint32_t w = halfHiZ ? std::max(1u, srcW >> 1u) : srcW;
+            const uint32_t h = halfHiZ ? std::max(1u, srcH >> 1u) : srcH;
+            if (!srcW || !srcH || !ensureHiZTex(w, h))
                 return false;
             clearComputeBindings();
             const bool msaa = depthTarget.desc().samples > 1u;
             m_dev.setStorageTexture(msaa ? 1u : 0u, &depthTarget, ~0u, true);
             m_dev.setStorageTexture(0u, m_hizTex.get(), 0u, false);
-            render::GpuHiZParams hp{w, h, w, h};
+            render::GpuHiZParams hp{srcW, srcH, w, h};
             m_dev.updateBuffer(*m_hizCb, &hp, sizeof(hp));
             m_dev.setComputePipeline((msaa ? m_csHiZMip0Msaa : m_csHiZMip0).get());
             m_dev.setComputeConstants(0u, m_hizCb.get());
             m_dev.dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+            // [gta-recomp] Ensure mip 0 / downsample / tail UAV writes are visible before subsequent reads.
             m_dev.uavBarrier(nullptr, m_hizTex.get());
             m_dev.setStorageTexture(0u, nullptr, 0u, true);
             m_dev.setStorageTexture(1u, nullptr, 0u, true);
@@ -4076,6 +4242,26 @@ namespace
             uint32_t mw = w, mh = h;
             for (uint32_t m = 0u; m + 1u < m_hizMips; ++m)
             {
+                const uint32_t rem = m_hizMips - 1u - m;
+                if (m_csHiZTail && mw <= 31u && mh <= 31u && rem >= 2u && rem <= 4u)
+                {
+                    render::GpuHiZParams thp{mw, mh, rem, 0u};
+                    m_dev.updateBuffer(*m_hizCb, &thp, sizeof(thp));
+                    m_dev.setStorageTexture(0u, m_hizTex.get(), m, true);
+                    for (uint32_t k = 0u; k < 4u; ++k)
+                    {
+                        if (k < rem)
+                            m_dev.setStorageTexture(k, m_hizTex.get(), m + 1u + k, false);
+                        else
+                            m_dev.setStorageTexture(k, nullptr, 0u, false);
+                    }
+                    m_dev.setComputePipeline(m_csHiZTail.get());
+                    m_dev.setComputeConstants(0u, m_hizCb.get());
+                    m_dev.dispatch(1u, 1u, 1u);
+                    // [gta-recomp]
+                    m_dev.uavBarrier(nullptr, m_hizTex.get());
+                    break;
+                }
                 const uint32_t nw = std::max(1u, mw >> 1u), nh = std::max(1u, mh >> 1u);
                 render::GpuHiZParams dhp{mw, mh, nw, nh};
                 m_dev.updateBuffer(*m_hizCb, &dhp, sizeof(dhp));
@@ -4084,6 +4270,7 @@ namespace
                 m_dev.setComputePipeline(m_csHiZDownsample.get());
                 m_dev.setComputeConstants(0u, m_hizCb.get());
                 m_dev.dispatch((nw + 7u) / 8u, (nh + 7u) / 8u, 1u);
+                // [gta-recomp]
                 m_dev.uavBarrier(nullptr, m_hizTex.get());
                 mw = nw;
                 mh = nh;
@@ -4114,10 +4301,11 @@ namespace
 
         struct IndirectBucket
         {
-            uint32_t pipeKey = 0;
+            uint64_t pipeKey = 0;
             rhi::Pipeline *pipe = nullptr;
             uint32_t count = 0;
             uint32_t argBase = 0;
+            bool blendConstant = false;
         };
 
         void drawIndirectBuckets(rhi::Texture *colorTarget, rhi::Texture *depthTarget, const int scissor[4],
@@ -4131,6 +4319,12 @@ namespace
             {
                 if (!buckets[b].count || !buckets[b].pipe)
                     continue;
+                if (buckets[b].blendConstant)
+                {
+                    float k[4];
+                    singleSourceConstant(0, 0, k);
+                    m_dev.setBlendConstant(k);
+                }
                 m_dev.setPipeline(*buckets[b].pipe);
                 m_dev.setConstants(0u, *m_drawCb);
                 m_dev.setGraphicsStorageBuffer(0u, m_chunkMetaBuf.get(), 0u, chunkMetaBytes);
@@ -4149,13 +4343,29 @@ namespace
         {
             if (ci >= m_arenaBatchPreparedUntil || f.cmds[ci].type != CmdType::NativeDraw)
                 return false;
+            static const bool indirectAlpha = [] {
+                const char *e = std::getenv("PS2X_HW_INDIRECT_ALPHA");
+                return e && e[0] == '1';
+            }();
+            auto eligibleSub = [&](const PreparedArenaCmd &pc) -> bool {
+                if (pc.subCount == 0u)
+                    return false;
+                if (indirectAlpha)
+                    return true;
+                // [gta-recomp] Keep blended (fragMinA < 128), non-zwrite, and multi-pass (afail / cutoutTwoPass)
+                // draws out of 2-pass Hi-Z indirect buckets while keeping opaque-equivalent world geometry (As >= 1.0)
+                // eligible for indirect GPU culling.
+                if (pc.subCount != 1u || pc.firstSub >= m_preparedArenaSubs.size())
+                    return false;
+                return m_preparedArenaSubs[pc.firstSub].orderIndependent;
+            };
             const uint32_t startIdx = f.cmds[ci].index;
             if (startIdx >= m_preparedArenaCmds.size())
                 return false;
             const NativeDrawCmd &firstDraw = f.nativeDraws[startIdx];
             const PreparedArenaCmd &firstPc = m_preparedArenaCmds[startIdx];
             if (firstDraw.kind != GSNativeDraw::VcsWorld || firstDraw.transient || firstDraw.s.texIsRt ||
-                firstPc.subCount == 0u)
+                !eligibleSub(firstPc))
                 return false;
 
             IndirectBucket buckets[kMaxIndirectBuckets]{};
@@ -4185,7 +4395,7 @@ namespace
                     runEndCi = k + 1u;
                     continue;
                 }
-                if (nk.transient || nk.s.texIsRt || pk.subCount == 0u)
+                if (nk.transient || nk.s.texIsRt || !eligibleSub(pk))
                     break;
 
                 rhi::Texture *cTgt = nullptr, *dTgt = nullptr;
@@ -4225,8 +4435,8 @@ namespace
                     {
                         const ArenaSubDraw &sub = m_preparedArenaSubs[pk.firstSub + si];
                         bool dual = false;
-                        const uint32_t key =
-                            drawPipelineKey(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, 0, true, dual);
+                        const uint64_t key = drawPipelineKey(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3,
+                                                             sub.sampleMode, true, dual);
                         uint32_t found = kMaxIndirectBuckets;
                         for (uint32_t b = 0u; b < tempNewBuckets; ++b)
                         {
@@ -4245,8 +4455,9 @@ namespace
                             }
                             found = tempNewBuckets++;
                             buckets[found].pipeKey = key;
-                            buckets[found].pipe =
-                                &drawPipeline(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3, 0, true);
+                            buckets[found].pipe = &drawPipeline(sub.blend, sub.mask, sub.depthOn, sub.ztst, sub.zwrite, 3,
+                                                                sub.sampleMode, true);
+                            buckets[found].blendConstant = sub.blend.constant;
                             tempCounts[found] = 0u;
                         }
                         ++tempCounts[found];
@@ -4268,7 +4479,8 @@ namespace
                 runEndCi = k + 1u;
             }
 
-            if (activeCmds < 4u || m_candTmp.size() < 4u)
+            const uint32_t minCmds = minIndirectCmds();
+            if (activeCmds < minCmds || m_candTmp.size() < minCmds)
                 return false;
 
             const uint32_t totalCands = static_cast<uint32_t>(m_candTmp.size());
@@ -4311,8 +4523,11 @@ namespace
             const bool hadHistBefore = m_hizEverValid;
             const bool bypassHist = twoPassHiZ && !hadHistBefore;
 
-            const uint32_t hizTexW = batchDepth ? batchDepth->desc().width : 1u;
-            const uint32_t hizTexH = batchDepth ? batchDepth->desc().height : 1u;
+            const bool halfHiZ =
+                enableHiZ && batchDepth && hizHalfEnabled() && batchDepth->desc().width >= 64u &&
+                batchDepth->desc().height >= 64u;
+            const uint32_t hizTexW = batchDepth ? (halfHiZ ? std::max(1u, batchDepth->desc().width >> 1u) : batchDepth->desc().width) : 1u;
+            const uint32_t hizTexH = batchDepth ? (halfHiZ ? std::max(1u, batchDepth->desc().height >> 1u) : batchDepth->desc().height) : 1u;
             const uint32_t hizMips = enableHiZ ? render::calcMipLevels(hizTexW, hizTexH) : 1u;
             if (enableHiZ && !ensureHiZTex(hizTexW, hizTexH))
                 return false;
@@ -4321,7 +4536,8 @@ namespace
             const uint32_t zeroRetry = 0u;
             m_dev.updateBufferRegion(*m_candBuf, 0u, m_candTmp.data(), totalCands * sizeof(render::GpuCullCandidate));
             m_dev.updateBufferRegion(*m_bucketCountBuf, 0u, zeroCnt, size_t(bucketCount) * sizeof(uint32_t));
-            m_dev.updateBufferRegion(*m_retryListBuf, 0u, &zeroRetry, sizeof(zeroRetry));
+            if (twoPassHiZ && !bypassHist)
+                m_dev.updateBufferRegion(*m_retryListBuf, 0u, &zeroRetry, sizeof(zeroRetry));
 
             rhi::Buffer *cullConstSrc = m_chunkConstBuf.get();
             float cullTargetW = batchW, cullTargetH = batchH;
@@ -4425,9 +4641,22 @@ namespace
                     drawIndirectBuckets(batchColor, batchDepth, batchScissor, buckets, bucketCount);
             }
 
+            static const bool hizMultibatch = [] {
+                const char *e = std::getenv("PS2X_HW_HIZ_MULTIBATCH");
+                return !(e && e[0] == '0');
+            }();
+            bool singlePassUpdatedVis = false;
+            if (singlePassHiZ && hizMultibatch && batchDepth && buildHiZPyramid(*batchDepth))
+            {
+                // [gta-recomp] Refresh Hi-Z and persistent visibility history for secondary indirect runs on the same
+                // depth target even outside freeze collection so chunks never carry stale vis history across batches.
+                dispatchUpdateVis(totalCands, cp, 1u | 2u);
+                singlePassUpdatedVis = true;
+            }
+
             if (m_hizFreezeCollecting && m_frameHiZBuilt)
             {
-                if (singlePassHiZ)
+                if (singlePassHiZ && !singlePassUpdatedVis)
                 {
                     endPass();
                     clearComputeBindings();
@@ -4562,6 +4791,24 @@ namespace
             bool zwrite = false, ate = false;
             resolveAlphaAndBlend(s, tex, texMinAlpha, plainTexture, layer, target, native, meshMinVertA, minVertAlpha,
                                  depthOn, c, b, mask, zwrite, ate, afail);
+            {
+                // [sa] Projected shadows and decals (textured, blended, GEQUAL, no Z write): small Z24 offset on filterDest.w
+                // except 2D at the far plane (s.zFar, where the radar's map tile sits 1 Z24 unit from its mask).
+                static const float zb = [] { const char *e = std::getenv("VCS_SHADOW_ZBIAS"); return e ? static_cast<float>(std::atof(e)) : 128.0f; }();
+                static const bool on2d = [] { const char *e = std::getenv("VCS_SHADOW_ZBIAS_2D"); return e && e[0] == '1'; }();
+                if (zb != 0.0f && !native && s.zte && s.ztst == 2u && s.zmsk && s.tme && s.abe && (on2d || !s.zFar))
+                    c.filterDest[3] = zb / 16777216.0f;
+            }
+            if (!m_dualSource)
+            {
+                toSingleSource(b, s.bc);
+                if (b.constant)
+                {
+                    float k[4];
+                    singleSourceConstant(s.bc, s.fix, k);
+                    m_dev.setBlendConstant(k);
+                }
+            }
 
             // pass 1: pixels passing the alpha test (or all of them)
             auto submit = [&](rhi::Pipeline &pipeline)
@@ -4578,10 +4825,52 @@ namespace
                 else
                     m_dev.draw(count, first);
             };
+            auto submitBlended = [&](uint8_t m, bool zw)
+            {
+                if (b.pre && b.enable)
+                {
+                    GsBlend p = b;
+                    p.pre = false;
+                    p.premul = 3;
+                    p.op = rhi::BlendOp::Add;
+                    p.src = rhi::BlendFactor::DstColor;
+                    p.dst = rhi::BlendFactor::One;
+                    p.srcAlpha = rhi::BlendFactor::One;
+                    p.dstAlpha = rhi::BlendFactor::Zero;
+                    p.cInAlpha = false;
+                    p.constant = false;
+                    const int keep = c.blendCPremul[1];
+                    c.blendCPremul[1] = 3;
+                    submit(drawPipeline(p, m, depthOn, s.ztst, false, s.mode, drawSampleMode(c)));
+                    c.blendCPremul[1] = keep;
+                }
+                if (b.post && b.enable)
+                {
+                    GsBlend p = b;
+                    p.post = false;
+                    submit(drawPipeline(p, m, depthOn, s.ztst, false, s.mode, drawSampleMode(c)));
+                    GsBlend p2 = b;
+                    p2.post = false;
+                    p2.premul = 3;
+                    p2.op = rhi::BlendOp::Add;
+                    p2.src = rhi::BlendFactor::DstColor;
+                    p2.dst = rhi::BlendFactor::One;
+                    p2.srcAlpha = rhi::BlendFactor::One;
+                    p2.dstAlpha = rhi::BlendFactor::Zero;
+                    p2.cInAlpha = false;
+                    p2.constant = false;
+                    const int keep = c.blendCPremul[1];
+                    c.blendCPremul[1] = 3;
+                    submit(drawPipeline(p2, m, depthOn, s.ztst, zw, s.mode, drawSampleMode(c)));
+                    c.blendCPremul[1] = keep;
+                    return;
+                }
+                submit(drawPipeline(b, m, depthOn, s.ztst, zw, s.mode, drawSampleMode(c)));
+            };
             if (ate && s.atst != 1u && afail != 0u)
             {
                 // AFAIL other than KEEP: draw the passing pixels normally, the failing ones with the AFAIL mask
-                submit(drawPipeline(b, mask, depthOn, s.ztst, zwrite, s.mode, drawSampleMode(c)));
+                submitBlended(mask, zwrite);
                 c.atstArefAfailRt[2] = 1;
                 if (afail == 1u) zwrite = false;                      // FB_ONLY
                 else if (afail == 2u) mask = 0;                       // ZB_ONLY
@@ -4591,7 +4880,7 @@ namespace
             {
                 c.linearIipFgeAte[3] = 0; // no alpha test (ATST ALWAYS)
             }
-            submit(drawPipeline(b, mask, depthOn, s.ztst, zwrite, s.mode, drawSampleMode(c)));
+            submitBlended(mask, zwrite);
         }
 
         // a draw that samples its own target reads a copy (D3D cannot sample a bound render target)
@@ -4609,12 +4898,13 @@ namespace
         rhi::Device &m_dev;
         uint32_t m_scale;
         bool m_ready = false;
+        bool m_dualSource = true;
         std::unique_ptr<rhi::Buffer> m_vb, m_drawCb, m_quadCb, m_worldCb;
         std::unique_ptr<rhi::Buffer> m_instanceCb; // [gta-recomp] an instanced native draw's rows (gs_draw.hlsl b2)
         ConstShadow m_drawCbLast, m_worldCbLast; // [gta-recomp] updateConstants: what the two buffers hold
         struct PipeSlot
         {
-            uint32_t key = 0;
+            uint64_t key = 0;
             rhi::Pipeline *pipe = nullptr;
             bool valid = false;
         };
@@ -4716,7 +5006,7 @@ namespace
         std::unique_ptr<rhi::Sampler> m_anisoSampler[2][2]; // [gta-recomp] [U repeat][V repeat]
         std::unique_ptr<rhi::Sampler> m_gatherSampler[2][2]; // [gta-recomp] nearest, [U repeat][V repeat]: gs_draw.hlsl mode 3
         std::unique_ptr<rhi::Pipeline> m_blit, m_fillColor, m_fillDepth, m_droplets;
-        std::unordered_map<uint32_t, std::unique_ptr<rhi::Pipeline>> m_drawPipelines;
+        std::unordered_map<uint64_t, std::unique_ptr<rhi::Pipeline>> m_drawPipelines;
         std::unordered_map<uint32_t, Rt> m_rts;
         std::vector<std::unique_ptr<rhi::Texture>> m_spareTargets; // [gta-recomp] spareTarget / makeTarget
         struct DroppedSize
@@ -4736,7 +5026,7 @@ namespace
         static constexpr uint32_t kMaxWorldIbIndices = 33554432u;    // 128 MiB cap
         static constexpr uint32_t kInitialVisSlots = 16384u;
         static constexpr uint32_t kMaxVisSlots = 131072u;
-        static constexpr uint32_t kMaxIndirectBuckets = 8u;
+        static constexpr uint32_t kMaxIndirectBuckets = 16u;
 
     private:
 
@@ -4752,6 +5042,8 @@ namespace
             m_csHiZMip0 = m_dev.createComputePipeline({sh.hizMip0CS, "gs hiz mip0"});
             m_csHiZMip0Msaa = m_dev.createComputePipeline({sh.hizMip0MsaaCS, "gs hiz mip0 msaa"});
             m_csHiZDownsample = m_dev.createComputePipeline({sh.hizDownsampleCS, "gs hiz downsample"});
+            if (sh.hizTailCS.data)
+                m_csHiZTail = m_dev.createComputePipeline({sh.hizTailCS, "gs hiz tail"});
             m_csCullPass1 = m_dev.createComputePipeline({sh.gpuCullPass1CS, "gs gpu cull pass1"});
             m_csCullPass2 = m_dev.createComputePipeline({sh.gpuCullPass2CS, "gs gpu cull pass2"});
             m_csUpdateVis = m_dev.createComputePipeline({sh.gpuUpdateVisCS, "gs gpu update vis"});
@@ -4778,6 +5070,7 @@ namespace
                 m_csHiZMip0.reset();
                 m_csHiZMip0Msaa.reset();
                 m_csHiZDownsample.reset();
+                m_csHiZTail.reset();
                 m_csCullPass1.reset();
                 m_csCullPass2.reset();
                 m_csUpdateVis.reset();
@@ -5143,7 +5436,7 @@ namespace
                 return;
             std::fprintf(stderr,
                          "[world-arena] frames=%llu arenaDraws=%llu indirectBatches=%llu indirectCalls=%llu indirectSubs=%llu "
-                         "fallback=%llu(tr=%llu,rt=%llu,mesh=%llu,idx=%llu,tex=%llu,cap=%llu) "
+                         "fallback=%llu(tr=%llu,rt=%llu,mesh=%llu,idx=%llu,tex=%llu[null=%llu,full=%llu],cap=%llu,pre=%llu) "
                          "frameChunks=%u chunksResident=%zu vb=%u/%u(%u%%) ib=%u/%u(%u%%) bindless=%u/%u texDedupHits=%llu\n",
                          static_cast<unsigned long long>(logFrames),
                          static_cast<unsigned long long>(m_arenaDrawsExecuted),
@@ -5156,13 +5449,17 @@ namespace
                          static_cast<unsigned long long>(m_arenaFallbackByReason[3]),
                          static_cast<unsigned long long>(m_arenaFallbackByReason[4]),
                          static_cast<unsigned long long>(m_arenaFallbackByReason[5]),
+                         static_cast<unsigned long long>(m_arenaFallbackTexNull),
+                         static_cast<unsigned long long>(m_arenaFallbackBindlessFull),
                          static_cast<unsigned long long>(m_arenaFallbackByReason[6]),
+                         static_cast<unsigned long long>(m_arenaFallbackByReason[7]),
                          m_frameChunkBase, m_arenaMeshes.size(),
                          m_vbAlloc.allocatedCount(), m_vbAlloc.capacity(), m_vbAlloc.utilizationPercent(),
                          m_ibAlloc.allocatedCount(), m_ibAlloc.capacity(), m_ibAlloc.utilizationPercent(),
                          m_activeBindlessCount, m_dev.capabilities().maxBindlessTextures,
                          static_cast<unsigned long long>(m_texDedupHits));
             m_arenaDrawsExecuted = m_indirectBatches = m_indirectCalls = m_indirectSubs = m_arenaFallbackDraws = logFrames = 0u;
+            m_arenaFallbackTexNull = m_arenaFallbackBindlessFull = 0u;
             std::memset(m_arenaFallbackByReason, 0, sizeof(m_arenaFallbackByReason));
             since = ps2x::hostNow();
         }
@@ -5185,7 +5482,8 @@ namespace
         size_t m_arenaBatchPreparedUntil = 0;
         uint64_t m_arenaDrawsExecuted = 0, m_indirectBatches = 0, m_indirectCalls = 0, m_indirectSubs = 0;
         uint64_t m_arenaFallbackDraws = 0, m_texDedupHits = 0;
-        uint64_t m_arenaFallbackByReason[7]{};
+        uint64_t m_arenaFallbackByReason[8]{};
+        uint64_t m_arenaFallbackTexNull = 0, m_arenaFallbackBindlessFull = 0;
         std::unordered_map<uint64_t, ArenaMesh> m_arenaMeshes;
         std::vector<render::GpuChunkMeta> m_batchMetaTmp;
         std::vector<render::GpuWorldConstants> m_batchConstTmp, m_frameWorldConsts;
@@ -5193,7 +5491,7 @@ namespace
         std::vector<ArenaSubDraw> m_preparedArenaSubs;
         std::unique_ptr<rhi::Sampler> m_linearClampRepeat, m_linearRepeatClamp;
         std::vector<uint32_t> m_arenaTmpIndices, m_arenaTmpPrefix;
-        std::unique_ptr<rhi::ComputePipeline> m_csHiZMip0, m_csHiZMip0Msaa, m_csHiZDownsample;
+        std::unique_ptr<rhi::ComputePipeline> m_csHiZMip0, m_csHiZMip0Msaa, m_csHiZDownsample, m_csHiZTail;
         std::unique_ptr<rhi::ComputePipeline> m_csCullPass1, m_csCullPass2, m_csUpdateVis;
         std::unique_ptr<rhi::Texture> m_hizTex;
         uint32_t m_hizW = 0, m_hizH = 0, m_hizMips = 0;
@@ -5250,6 +5548,9 @@ namespace
         rhi::Texture *m_passColor = nullptr, *m_passDepth = nullptr;
     };
 
+    class HwBackend;
+    std::atomic<HwBackend *> g_activeHwBackend{nullptr};
+
     // ------------------------------------------------------------------------------------------------------
     class HwBackend final : public GSHwBackendHandle, public GSHwPresenter
     {
@@ -5262,9 +5563,13 @@ namespace
             rc.evictCtx = this;
             rc.onEvictGif = &HwBackend::onEvictPinnedGifSlot;
             rc.onEvictNative = &HwBackend::onEvictPinnedNativeSlot;
+            g_activeHwBackend.store(this, std::memory_order_release);
         }
         ~HwBackend() override
         {
+            HwBackend *expected = this;
+            g_activeHwBackend.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            ps2SetFramesQueued(0u);
             auto &rc = ps2_upload_cache::receiverCache();
             if (rc.evictCtx == this)
             {
@@ -5311,6 +5616,7 @@ namespace
         void Reset() override
         {
             m_cpu.Reset();
+            m_cpuTransferDirty = false;
             m_lastClut.valid = false;
             std::fill(m_blockLastWriter.begin(), m_blockLastWriter.end(), UINT64_MAX);
             std::fill(m_meshSeen.begin(), m_meshSeen.end(), 0ull);
@@ -5561,10 +5867,13 @@ namespace
             thread_local std::vector<HwVertex> hv;
             hv.resize(count);
             bool anyFar = false;
+            bool allFar = count > 0u;
             for (uint32_t i = 0; i < count; ++i)
             {
                 hv[i] = hwVertex(state, vertices[i], ofx, ofy, zs);
-                anyFar |= hv[i].z >= 0.99999f;
+                const bool vFar = hv[i].z >= 0.99999f;
+                anyFar |= vFar;
+                allFar &= vFar;
             }
             const uint32_t source = gsCurrentDrawSource() | kGsDrawSourcePacked;
             // [gta-recomp] PATH2 (the game's Im2D: HUD, text, menus, sprites) is asked about by the HUD classifier, with each
@@ -5581,6 +5890,7 @@ namespace
             }();
             if (!classify && !s.texIsRt && !(wide && s.fbw == 10u && (!widePacked3d || anyFar)))
             {
+                s.zFar = allFar ? 1u : 0u;
                 Frame &f = *m_frame;
                 const size_t firstVertex = f.vertices.size();
                 const uint32_t maxVerts = (type == GS_PRIM_TRIANGLE) ? (count / 3u) * 3u : (count > 2u ? (count - 2u) * 3u : 0u);
@@ -5671,7 +5981,7 @@ namespace
 
         void noteDepthBuffer(const HwState &s) // a depth buffer in real use (tested against)
         {
-            DepthInfo &di = m_depthBufs[s.zbp];
+            DepthInfo &di = ensureDepthBuffer(s.zbp);
             di.zpsm = s.zpsm;
             di.fbw = s.fbw;
             di.height = std::max<uint32_t>(di.height, std::min<uint32_t>(s.scy1 + 1u, 1024u));
@@ -5886,6 +6196,7 @@ namespace
                 x1 = std::max(x1, out[i].x);
                 far = far && out[i].z >= 0.99999f; // the largest Z24 / Z32 value
             }
+            s.zFar = far ? 1u : 0u; // [sa] no shadow Z offset for these (draw(): the radar's map tile vs its mask)
             // 3D (widescreen presentation): depth-tested, not at the far plane
             if (s.zte && s.ztst >= 2u && !far)
                 m_frame->had3d = true;
@@ -6046,6 +6357,11 @@ namespace
         {
             uint32_t zpsm = 0, fbw = 1, height = 1; // height: lowest scissor row + 1 of the draws using it
         };
+        struct DepthEntry
+        {
+            uint32_t zbp = 0;
+            DepthInfo info{};
+        };
 
         // [gta-recomp] Games clear Z by drawing a flat colour sprite into the depth buffer's memory. VCS (Z24 640x448
         // at zbp 280) draws one 640x224 CT32 sprite with FBP = 280 and ZBP = 350, Z test ALWAYS, Z write on: the colour
@@ -6093,14 +6409,14 @@ namespace
         }
 
         // The depth buffer whose pages contain `page`, if any.
-        const std::pair<const uint32_t, DepthInfo> *depthBufferAt(uint32_t page) const
+        const DepthEntry *depthBufferAt(uint32_t page) const
         {
-            for (const auto &entry : m_depthBufs)
+            for (const DepthEntry &entry : m_depthBufs)
             {
                 uint32_t zpw, zph;
-                pageSize(entry.second.zpsm, zpw, zph);
-                const uint32_t perRow = std::max<uint32_t>(1u, (std::max<uint32_t>(entry.second.fbw, 1u) * 64u + zpw - 1u) / zpw);
-                if (page >= entry.first && page < entry.first + perRow * ((entry.second.height + zph - 1u) / zph))
+                pageSize(entry.info.zpsm, zpw, zph);
+                const uint32_t perRow = std::max<uint32_t>(1u, (std::max<uint32_t>(entry.info.fbw, 1u) * 64u + zpw - 1u) / zpw);
+                if (page >= entry.zbp && page < entry.zbp + perRow * ((entry.info.height + zph - 1u) / zph))
                     return &entry;
             }
             return nullptr;
@@ -6110,19 +6426,19 @@ namespace
         template <typename ValueFn>
         void fillDepthPages(uint32_t base, uint32_t fbw, uint32_t psm, float y0, float y1, ValueFn value)
         {
-            const auto *depth = depthBufferAt(base);
+            const DepthEntry *depth = depthBufferAt(base);
             if (!depth)
                 return;
-            const DepthInfo &di = depth->second;
+            const DepthInfo &di = depth->info;
             uint32_t pw, ph, zpw, zph;
             pageSize(psm, pw, ph);
             pageSize(di.zpsm, zpw, zph);
             const uint32_t perRow = std::max<uint32_t>(1u, (std::max<uint32_t>(fbw, 1u) * 64u + pw - 1u) / pw);
             const uint32_t depthPerRow = std::max<uint32_t>(1u, (std::max<uint32_t>(di.fbw, 1u) * 64u + zpw - 1u) / zpw);
-            const uint32_t pageFirst = base - depth->first + static_cast<uint32_t>(y0) / ph * perRow;
-            const uint32_t pageLast = base - depth->first + (static_cast<uint32_t>(y1) + ph - 1u) / ph * perRow; // exclusive
+            const uint32_t pageFirst = base - depth->zbp + static_cast<uint32_t>(y0) / ph * perRow;
+            const uint32_t pageLast = base - depth->zbp + (static_cast<uint32_t>(y1) + ph - 1u) / ph * perRow; // exclusive
             DepthFillCmd fill;
-            fill.zbp = depth->first;
+            fill.zbp = depth->zbp;
             fill.width = di.fbw * 64u;
             fill.y0 = pageFirst / depthPerRow * zph;
             fill.y1 = (pageLast + depthPerRow - 1u) / depthPerRow * zph;
@@ -6416,12 +6732,28 @@ namespace
             return 1;
         }
 
+        void ensureCpuTransfer()
+        {
+            if (m_cpuTransferDirty)
+            {
+                m_cpu.BeginTransfer(m_transfer);
+                m_cpuTransferDirty = false;
+            }
+        }
+
         void BeginTransfer(const GSTransferCommand &command) override
         {
             if (command.direction != 0u) // local -> host / local -> local read VRAM right away
                 materializeAll();
             m_transfer = command;
-            m_cpu.BeginTransfer(command);
+            // Defer m_cpu.BeginTransfer (mutex + state setup) for lazy host->local transfers until an actual CPU write runs.
+            if (command.direction == 0u && lazyUploadsEnabled() && fastUploadOpt())
+                m_cpuTransferDirty = true;
+            else
+            {
+                m_cpu.BeginTransfer(command);
+                m_cpuTransferDirty = false;
+            }
             static const bool debug = std::getenv("PS2X_HW_DEBUG") != nullptr;
             if (debug && m_loggedTransfers < 400u)
             {
@@ -6554,37 +6886,28 @@ namespace
                 if (fastUploadOpt())
                 {
                     const UploadRecord &rec = m_fastUploads[(uploadKey ^ (uploadKey >> 16)) & (kUploadTableSize - 1u)];
-                    if (rec.valid && rec.key == uploadKey && rec.hash == dataHash && rec.first == first && rec.gens.size() == last - first)
+                    if (rec.valid && rec.key == uploadKey && rec.hash == dataHash && rec.first == first && rec.pages == last - first &&
+                        pagesUntouched(first, last, rec.writeSeq))
                     {
-                        bool untouched = true;
-                        for (uint32_t p = first; p < last && untouched; ++p)
-                            untouched = m_pageGen[p] == rec.gens[p - first];
-                        if (untouched)
-                        {
-                            ++m_skippedUploads;
-                            return;
-                        }
+                        ++m_skippedUploads;
+                        return;
                     }
                 }
                 else
                 {
                     auto it = m_uploads.find(uploadKey);
-                    if (it != m_uploads.end() && it->second.hash == dataHash && it->second.first == first && it->second.gens.size() == last - first)
+                    if (it != m_uploads.end() && it->second.hash == dataHash && it->second.first == first &&
+                        it->second.pages == last - first && pagesUntouched(first, last, it->second.writeSeq))
                     {
-                        bool untouched = true;
-                        for (uint32_t p = first; p < last && untouched; ++p)
-                            untouched = m_pageGen[p] == it->second.gens[p - first];
-                        if (untouched)
-                        {
-                            ++m_skippedUploads;
-                            return;
-                        }
+                        ++m_skippedUploads;
+                        return;
                     }
                 }
             }
             const uint32_t dpsm = t.bitbltbuf.dpsm;
+            const bool overlapsRt = overlapsRenderTarget(first, last);
             if (wholeTransfer && sizeBytes != 0u && lazyUploadsEnabled() &&
-                (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8 || dpsm == GS_PSM_CT32 || dpsm == GS_PSM_CT16) && !overlapsRenderTarget(first, last))
+                (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8 || dpsm == GS_PSM_CT32 || dpsm == GS_PSM_CT16) && !overlapsRt)
             {
                 m_uploadRaster = raster;
                 deferUpload(data, sizeBytes, dataHash, cachedSlot, cachedOff);
@@ -6599,7 +6922,7 @@ namespace
                         static auto lastWhy = ps2x::hostNow();
                         char key[96];
                         std::snprintf(key, sizeof(key), "%s psm %u %ux%u %u bytes%s", !wholeTransfer ? "partial" : "whole", dpsm, t.trxreg.rrw, t.trxreg.rrh, sizeBytes,
-                                      wholeTransfer && overlapsRenderTarget(first, last) ? " over a render target" : "");
+                                      wholeTransfer && overlapsRt ? " over a render target" : "");
                         ++why[key];
                         if (ps2x::hostNow() - lastWhy > std::chrono::seconds(5))
                         {
@@ -6615,10 +6938,11 @@ namespace
                     }
                 }
                 if (prepareDirectUpload() && ++m_lazyWhy[2])
-                    m_cpu.BeginTransfer(m_transfer); // replaying queued uploads replaced the CPU backend's transfer state
+                    m_cpuTransferDirty = true; // replaying queued uploads replaced the CPU backend's transfer state
+                ensureCpuTransfer();
                 m_cpu.UploadImage(data, sizeBytes);
             }
-            touchTransferDest();
+            touchTransferDestRange(first, last, overlapsRt);
             if (wholeTransfer)
             {
                 UploadInfo &info = getUploadAt(t.bitbltbuf.dbp);
@@ -6631,7 +6955,8 @@ namespace
                 info.w = t.trxreg.rrw;
                 info.h = t.trxreg.rrh;
                 info.first = first;
-                info.gens.assign(m_pageGen + first, last - first);
+                info.pages = last - first;
+                info.writeSeq = m_pageWriteSeq[first];
                 if (fastUploadOpt())
                 {
                     UploadRecord &rec = m_fastUploads[(uploadKey ^ (uploadKey >> 16)) & (kUploadTableSize - 1u)];
@@ -6639,7 +6964,8 @@ namespace
                     rec.key = uploadKey;
                     rec.hash = dataHash;
                     rec.first = first;
-                    rec.gens.assign(m_pageGen + first, last - first);
+                    rec.pages = last - first;
+                    rec.writeSeq = info.writeSeq;
                 }
                 else
                 {
@@ -6648,7 +6974,8 @@ namespace
                     UploadRecord &rec = m_uploads[uploadKey];
                     rec.hash = dataHash;
                     rec.first = first;
-                    rec.gens.assign(m_pageGen + first, last - first);
+                    rec.pages = last - first;
+                    rec.writeSeq = info.writeSeq;
                 }
             }
         }
@@ -6821,6 +7148,7 @@ namespace
         GSTransferSnapshot GetTransferSnapshot() const override
         {
             const_cast<HwBackend *>(this)->materializeAllKeepTransfer();
+            const_cast<HwBackend *>(this)->ensureCpuTransfer();
             return m_cpu.GetTransferSnapshot();
         }
 
@@ -6944,8 +7272,50 @@ namespace
             return on;
         }
 
+        void markRtPages(uint32_t fbp, uint32_t pageCount)
+        {
+            const uint32_t end = fbp + pageCount;
+            if (end > kPages)
+                m_rtOverflow = true;
+            const uint32_t hi = std::min(end, kPages);
+            for (uint32_t p = fbp; p < hi; ++p)
+                m_rtPageMask[p >> 6u] |= (1ull << (p & 63u));
+        }
+
+        void rebuildRtPageMask()
+        {
+            m_rtPageMask.fill(0ull);
+            m_rtOverflow = false;
+            for (const auto &[fbp, rt] : m_rts)
+                markRtPages(fbp, rt.pageRows * rt.fbw);
+        }
+
         bool overlapsRenderTarget(uint32_t first, uint32_t last) const
         {
+            const uint32_t hi = std::min(last, kPages);
+            if (first < hi)
+            {
+                const uint32_t w0 = first >> 6u, w1 = (hi - 1u) >> 6u;
+                const uint64_t m0 = (~0ull) << (first & 63u);
+                const uint64_t m1 = (~0ull) >> (63u - ((hi - 1u) & 63u));
+                if (w0 == w1)
+                {
+                    if (m_rtPageMask[w0] & (m0 & m1))
+                        return true;
+                }
+                else
+                {
+                    if (m_rtPageMask[w0] & m0)
+                        return true;
+                    for (uint32_t w = w0 + 1u; w < w1; ++w)
+                        if (m_rtPageMask[w])
+                            return true;
+                    if (m_rtPageMask[w1] & m1)
+                        return true;
+                }
+            }
+            if (!m_rtOverflow)
+                return false;
             for (const auto &[fbp, rt] : m_rts)
                 if (first < fbp + rt.pageRows * rt.fbw && last > fbp)
                     return true;
@@ -6953,18 +7323,21 @@ namespace
         }
 
         // Blocks of a rectangle; formats RectBlocks does not know count as their whole pages.
-        void rectBlocks(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint16_t> &touched,
-                        std::vector<uint16_t> *full)
+        // Deduplicates touched blocks once on cache fill so deferUpload avoids vector copies and per-upload dedup.
+        struct RectBlocksMemo
+        {
+            uint32_t psm = 0, bp = 0, bw = 0, x = 0, y = 0, w = 0, h = 0;
+            bool valid = false;
+            std::vector<uint16_t> touched, full;
+        };
+        std::array<RectBlocksMemo, 128u> m_rectBlocksMemo;
+
+        const RectBlocksMemo &rectBlocksMemo(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
         {
             const uint32_t idx = (bp ^ (psm * 2654435761u) ^ (bw << 7) ^ (w << 3) ^ h ^ (x << 5) ^ (y << 9)) & 127u;
             RectBlocksMemo &memo = m_rectBlocksMemo[idx];
             if (memo.valid && memo.psm == psm && memo.bp == bp && memo.bw == bw && memo.x == x && memo.y == y && memo.w == w && memo.h == h)
-            {
-                touched.insert(touched.end(), memo.touched.begin(), memo.touched.end());
-                if (full)
-                    full->insert(full->end(), memo.full.begin(), memo.full.end());
-                return;
-            }
+                return memo;
             memo.psm = psm;
             memo.bp = bp;
             memo.bw = bw;
@@ -6982,7 +7355,28 @@ namespace
                     for (uint32_t b = 0; b < 32u; ++b)
                         memo.touched.push_back(static_cast<uint16_t>(((pg * 32u) + b) % kBlocks));
             }
+            if (++m_touchedGen == 0u)
+            {
+                std::fill(m_touchedStamp.begin(), m_touchedStamp.end(), 0u);
+                m_touchedGen = 1u;
+            }
+            const uint32_t stamp = m_touchedGen;
+            uint32_t uniq = 0;
+            for (uint16_t b : memo.touched)
+                if (m_touchedStamp[b] != stamp)
+                {
+                    m_touchedStamp[b] = stamp;
+                    memo.touched[uniq++] = b;
+                }
+            memo.touched.resize(uniq);
             memo.valid = true;
+            return memo;
+        }
+
+        void rectBlocks(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint16_t> &touched,
+                        std::vector<uint16_t> *full)
+        {
+            const RectBlocksMemo &memo = rectBlocksMemo(psm, bp, bw, x, y, w, h);
             touched.insert(touched.end(), memo.touched.begin(), memo.touched.end());
             if (full)
                 full->insert(full->end(), memo.full.begin(), memo.full.end());
@@ -7031,70 +7425,8 @@ namespace
             return source;
         }
 
-        void retire(PendingUpload &u)
+        void setPendingUploadPayload(PendingUpload &pu, const uint8_t *data, uint32_t sizeBytes, uint32_t cacheSlot, uint32_t cacheOff)
         {
-            u.done = true;
-            for (uint32_t bi = 0; bi < u.blocks.size(); ++bi)
-                --m_blockPending[u.blocks[bi]];
-            m_pendingBytes -= u.sizeBytes;
-            if (u.cacheSlot != UINT32_MAX)
-            {
-                --m_gifSlotPins[u.cacheSlot];
-                u.cacheSlot = UINT32_MAX;
-                u.cacheOff = 0u;
-            }
-            else
-                recycleUploadData(u.data);
-            while (!m_pendingUploads.empty() && m_pendingUploads.front().done)
-            {
-                m_pendingUploads.pop_front();
-                ++m_pendingFrontId;
-            }
-        }
-
-        void deferUpload(const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash = 0ull, uint32_t cacheSlot = UINT32_MAX,
-                         uint32_t cacheOff = 0u)
-        {
-            const GSTransferCommand &t = m_transfer;
-            m_scratchTouched.clear();
-            m_scratchFull.clear();
-            rectBlocks(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh,
-                       m_scratchTouched, &m_scratchFull);
-            // blocks this upload overwrites completely: earlier queued writers of them lose those blocks
-            for (uint16_t b : m_scratchFull)
-            {
-                const uint64_t sw = m_soleBlockWriter[b];
-                if (sw == UINT64_MAX)
-                    continue;
-                if (sw != kMultiWriter)
-                {
-                    if (PendingUpload *old = pendingById(sw))
-                        if (old->live && --old->live == 0u)
-                        {
-                            retire(*old);
-                            ++m_lazyDropped;
-                        }
-                    m_soleBlockWriter[b] = UINT64_MAX;
-                    continue;
-                }
-                for (uint64_t id : m_blockWriters[b])
-                    if (PendingUpload *old = pendingById(id))
-                        if (old->live && --old->live == 0u)
-                        {
-                            retire(*old);
-                            ++m_lazyDropped;
-                        }
-                m_blockWriters[b].clear();
-                m_soleBlockWriter[b] = UINT64_MAX;
-            }
-            const uint64_t id = m_pendingFrontId + m_pendingUploads.size();
-            PendingUpload &pu = m_pendingUploads.emplaceBackReuse();
-            pu.done = false;
-            pu.takeStamp = 0u;
-            pu.cmd = t;
-            pu.raster = m_uploadRaster;
-            pu.dataHash = dataHash;
-            pu.sizeBytes = sizeBytes;
             if (cacheSlot != UINT32_MAX)
             {
                 pu.cacheSlot = cacheSlot;
@@ -7110,29 +7442,125 @@ namespace
                 pu.data.assign(data, data + sizeBytes);
                 ++m_deferCopied;
             }
-            if (fastUploadOpt())
+        }
+
+        void releasePendingUploadPayload(PendingUpload &u)
+        {
+            if (u.cacheSlot != UINT32_MAX)
             {
-                if (++m_touchedGen == 0u)
-                {
-                    std::fill(m_touchedStamp.begin(), m_touchedStamp.end(), 0u);
-                    m_touchedGen = 1u;
-                }
-                const uint32_t stamp = m_touchedGen;
-                uint32_t uniq = 0;
-                for (uint16_t b : m_scratchTouched)
-                    if (m_touchedStamp[b] != stamp)
-                    {
-                        m_touchedStamp[b] = stamp;
-                        m_scratchTouched[uniq++] = b;
-                    }
-                m_scratchTouched.resize(uniq);
+                --m_gifSlotPins[u.cacheSlot];
+                u.cacheSlot = UINT32_MAX;
+                u.cacheOff = 0u;
             }
             else
+                recycleUploadData(u.data);
+        }
+
+        void retire(PendingUpload &u)
+        {
+            u.done = true;
+            for (uint32_t bi = 0; bi < u.blocks.size(); ++bi)
+                --m_blockPending[u.blocks[bi]];
+            m_pendingBytes -= u.sizeBytes;
+            releasePendingUploadPayload(u);
+            while (!m_pendingUploads.empty() && m_pendingUploads.front().done)
             {
-                std::sort(m_scratchTouched.begin(), m_scratchTouched.end());
-                m_scratchTouched.erase(std::unique(m_scratchTouched.begin(), m_scratchTouched.end()), m_scratchTouched.end());
+                m_pendingUploads.pop_front();
+                ++m_pendingFrontId;
             }
-            pu.blocks.assign(m_scratchTouched.data(), m_scratchTouched.size());
+        }
+
+        void dropOverwrittenBlocks(const std::vector<uint16_t> &full)
+        {
+            for (uint16_t b : full)
+            {
+                const uint64_t sw = m_soleBlockWriter[b];
+                if (sw == UINT64_MAX)
+                    continue;
+                if (sw != kMultiWriter)
+                {
+                    if (PendingUpload *old = pendingById(sw))
+                        if (old->live && --old->live == 0u)
+                        {
+                            retire(*old);
+                            ++m_lazyDropped;
+                        }
+                    m_soleBlockWriter[b] = UINT64_MAX;
+                    continue;
+                }
+                for (uint64_t oldId : m_blockWriters[b])
+                    if (PendingUpload *old = pendingById(oldId))
+                        if (old->live && --old->live == 0u)
+                        {
+                            retire(*old);
+                            ++m_lazyDropped;
+                        }
+                m_blockWriters[b].clear();
+                m_soleBlockWriter[b] = UINT64_MAX;
+            }
+        }
+
+        void deferUpload(const uint8_t *data, uint32_t sizeBytes, uint64_t dataHash = 0ull, uint32_t cacheSlot = UINT32_MAX,
+                         uint32_t cacheOff = 0u)
+        {
+            const GSTransferCommand &t = m_transfer;
+            const RectBlocksMemo &rm = rectBlocksMemo(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw,
+                                                      t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh);
+            // Fast O(1) in-place replacement when overwriting the latest queued upload at back or same dbp with sole ownership.
+            if (!m_pendingUploads.empty() && !rm.full.empty() && rm.full.size() == rm.touched.size())
+            {
+                auto tryReplace = [&](PendingUpload &prev) -> bool {
+                    if (prev.done || prev.live != rm.touched.size() ||
+                        prev.cmd.bitbltbuf.dbp != t.bitbltbuf.dbp || prev.cmd.bitbltbuf.dbw != t.bitbltbuf.dbw ||
+                        prev.cmd.bitbltbuf.dpsm != t.bitbltbuf.dpsm || prev.cmd.trxpos.dsax != t.trxpos.dsax ||
+                        prev.cmd.trxpos.dsay != t.trxpos.dsay || prev.cmd.trxreg.rrw != t.trxreg.rrw ||
+                        prev.cmd.trxreg.rrh != t.trxreg.rrh)
+                        return false;
+                    releasePendingUploadPayload(prev);
+                    setPendingUploadPayload(prev, data, sizeBytes, cacheSlot, cacheOff);
+                    m_pendingBytes = m_pendingBytes - prev.sizeBytes + sizeBytes;
+                    prev.sizeBytes = sizeBytes;
+                    prev.cmd = t;
+                    prev.raster = m_uploadRaster;
+                    prev.dataHash = dataHash;
+                    ++m_lazyDeferred;
+                    ++m_lazyDropped;
+                    reportLazyStats();
+                    return true;
+                };
+                if (tryReplace(m_pendingUploads[m_pendingUploads.size() - 1u]))
+                    return;
+                static const bool lazyDbpReplace = [] {
+                    const char *e = std::getenv("PS2X_HW_LAZY_DBP");
+                    return !(e && e[0] == '0');
+                }();
+                if (lazyDbpReplace && t.bitbltbuf.dbp < kBlocks)
+                {
+                    const uint64_t prevId = m_dbpLastPending[t.bitbltbuf.dbp];
+                    if (PendingUpload *prev = pendingById(prevId))
+                    {
+                        bool sole = true;
+                        for (uint32_t bi = 0; bi < rm.touched.size() && sole; ++bi)
+                            sole = m_soleBlockWriter[rm.touched[bi]] == prevId;
+                        if (sole && tryReplace(*prev))
+                            return;
+                    }
+                }
+            }
+            // blocks this upload overwrites completely: earlier queued writers of them lose those blocks
+            dropOverwrittenBlocks(rm.full);
+            const uint64_t id = m_pendingFrontId + m_pendingUploads.size();
+            if (t.bitbltbuf.dbp < kBlocks)
+                m_dbpLastPending[t.bitbltbuf.dbp] = (rm.full.size() == rm.touched.size()) ? id : UINT64_MAX;
+            PendingUpload &pu = m_pendingUploads.emplaceBackReuse();
+            pu.done = false;
+            pu.takeStamp = 0u;
+            pu.cmd = t;
+            pu.raster = m_uploadRaster;
+            pu.dataHash = dataHash;
+            pu.sizeBytes = sizeBytes;
+            setPendingUploadPayload(pu, data, sizeBytes, cacheSlot, cacheOff);
+            pu.blocks.assign(rm.touched.data(), rm.touched.size());
             pu.live = pu.blocks.size();
             for (uint32_t bi = 0; bi < pu.blocks.size(); ++bi)
             {
@@ -7152,10 +7580,17 @@ namespace
                     m_blockWriters[b].push_back(id);
                 }
                 std::vector<uint64_t> &uploads = m_blockUploads[b];
-                if (uploads.size() >= 64u) // ids of written / dropped uploads leave when met; blocks nobody reads, here
-                    uploads.erase(std::remove_if(uploads.begin(), uploads.end(), [this](uint64_t old) { return !pendingById(old); }),
-                                  uploads.end());
-                uploads.push_back(id);
+                if (!uploads.empty() && !pendingById(uploads.back()))
+                {
+                    uploads.back() = id;
+                }
+                else
+                {
+                    if (uploads.size() >= 64u) // ids of written / dropped uploads leave when met; blocks nobody reads, here
+                        uploads.erase(std::remove_if(uploads.begin(), uploads.end(), [this](uint64_t old) { return !pendingById(old); }),
+                                      uploads.end());
+                    uploads.push_back(id);
+                }
             }
             m_pendingBytes += sizeBytes;
             ++m_lazyDeferred;
@@ -7302,41 +7737,12 @@ namespace
             if (m_pendingUploads.empty())
                 return false;
             const GSTransferCommand &t = m_transfer;
-            m_scratchTouched.clear();
-            m_scratchFull.clear();
-            rectBlocks(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh,
-                       m_scratchTouched, &m_scratchFull);
-            for (uint16_t b : m_scratchFull)
-            {
-                if (!m_blockPending[b])
-                    continue;
-                const uint64_t sw = m_soleBlockWriter[b];
-                if (sw == UINT64_MAX)
-                    continue;
-                if (sw != kMultiWriter)
-                {
-                    if (PendingUpload *old = pendingById(sw))
-                        if (old->live && --old->live == 0u)
-                        {
-                            retire(*old);
-                            ++m_lazyDropped;
-                        }
-                    m_soleBlockWriter[b] = UINT64_MAX;
-                    continue;
-                }
-                for (uint64_t id : m_blockWriters[b])
-                    if (PendingUpload *old = pendingById(id))
-                        if (old->live && --old->live == 0u)
-                        {
-                            retire(*old);
-                            ++m_lazyDropped;
-                        }
-                m_blockWriters[b].clear();
-                m_soleBlockWriter[b] = UINT64_MAX;
-            }
+            const RectBlocksMemo &rm = rectBlocksMemo(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw,
+                                                      t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh);
+            dropOverwrittenBlocks(rm.full);
             // whatever is still queued on these blocks (partly covered, or alive elsewhere) goes out first
-            const bool wrote = materializeBlocks(m_scratchTouched);
-            for (uint16_t b : m_scratchTouched)
+            const bool wrote = materializeBlocks(rm.touched);
+            for (uint16_t b : rm.touched)
                 m_blockLastWriter[b] = UINT64_MAX;
             return wrote;
         }
@@ -7345,9 +7751,8 @@ namespace
         {
             if (m_pendingUploads.empty())
                 return false;
-            m_scratchRead.clear();
-            rectBlocks(psm, bp, bw, x, y, w, h, m_scratchRead, nullptr);
-            return materializeBlocks(m_scratchRead);
+            const RectBlocksMemo &rm = rectBlocksMemo(psm, bp, bw, x, y, w, h);
+            return materializeBlocks(rm.touched);
         }
 
         bool materializeAll()
@@ -7365,7 +7770,7 @@ namespace
             if (!materializeRect(psm, bp, bw, x, y, w, h))
                 return false;
             if (m_transfer.direction == 0u)
-                m_cpu.BeginTransfer(m_transfer);
+                m_cpuTransferDirty = true;
             return true;
         }
         void materializeAllKeepTransfer()
@@ -7374,7 +7779,7 @@ namespace
             {
                 ++m_lazyWhy[3];
                 if (m_transfer.direction == 0u)
-                    m_cpu.BeginTransfer(m_transfer);
+                    m_cpuTransferDirty = true;
             }
         }
 
@@ -7480,27 +7885,35 @@ namespace
                     const uint64_t key = render::TextureReplacements::key(image->id);
                     TexCreate t;
                     t.key = key; t.w = image->width; t.h = image->height;
-                    if (!image->dds() && !image->pixels.empty())
-                    {
-                        t.minAlpha = computeMinAlpha(image->pixels);
-                        t.stochastic = isStochasticSurface(image->pixels, t.w, t.h);
-                    }
-                    else if (auto sit = m_replacementStochastic.find(image->id); sit != m_replacementStochastic.end())
-                        t.stochastic = sit->second;
-                    else if (auto pit = m_pendingReplacementStochastic.find(image->id); pit != m_pendingReplacementStochastic.end())
-                    {
-                        pit->second->done.wait(false);
-                        t.stochastic = pit->second->stochastic;
-                        m_replacementStochastic[image->id] = t.stochastic;
-                        m_pendingReplacementStochastic.erase(pit);
-                    }
-                    const size_t bytes = image->gpuBytes(m_anisotropy != 0); // [gta-recomp] a DDS's own size (block-compressed)
                     static const bool earlyPng = [] {
                         const char *e = std::getenv("PS2X_HW_EARLY_PNG");
                         return !(e && *e == '0');
                     }();
-                    if (image->dds() || earlyPng)
-                        makeReplacementEarly(t, image);
+                    if (!image->dds() && !image->pixels.empty())
+                    {
+                        if (!(earlyPng && earlyStochasticEnabled() && makeReplacementEarly(t, image, true)))
+                        {
+                            t.minAlpha = computeMinAlpha(image->pixels);
+                            t.stochastic = isStochasticSurface(image->pixels, t.w, t.h);
+                            if (earlyPng)
+                                makeReplacementEarly(t, image, false);
+                        }
+                    }
+                    else
+                    {
+                        if (auto sit = m_replacementStochastic.find(image->id); sit != m_replacementStochastic.end())
+                            t.stochastic = sit->second;
+                        else if (auto pit = m_pendingReplacementStochastic.find(image->id); pit != m_pendingReplacementStochastic.end())
+                        {
+                            pit->second->done.wait(false);
+                            t.stochastic = pit->second->stochastic;
+                            m_replacementStochastic[image->id] = t.stochastic;
+                            m_pendingReplacementStochastic.erase(pit);
+                        }
+                        if (image->dds() || earlyPng)
+                            makeReplacementEarly(t, image, false);
+                    }
+                    const size_t bytes = image->gpuBytes(m_anisotropy != 0); // [gta-recomp] a DDS's own size (block-compressed)
                     t.replacement = std::move(image);
                     m_frame->cmds.push_back({CmdType::TexCreate, uint32_t(m_frame->textures.size())});
                     m_frame->textures.push_back(std::move(t));
@@ -7577,7 +7990,9 @@ namespace
                 m_frame->inputNs = PSPadBackend::lastInputNs();
                 m_frame->queuedNs = steadyNs();
                 m_queue.push_back(std::move(m_frame));
+                ps2SetFramesQueued(static_cast<uint32_t>(m_queue.size()));
             }
+            m_queueCv.notify_all();
             m_frame = takeFreeFrame();
         }
 
@@ -7634,8 +8049,7 @@ namespace
 
         bool HasCachedMesh(uint64_t meshKey) const override
         {
-            return lazyMeshOpt() && m_meshLru.find(meshKey) != m_meshLru.end() &&
-                   m_mergeParticipants.find(meshKey) == m_mergeParticipants.end();
+            return lazyMeshOpt() && m_meshLru.find(meshKey) != m_meshLru.end() && !isMergeParticipant(meshKey);
         }
 
         bool SubmitNative(const GSDrawState &state, const GSNativeDraw &draw) override
@@ -7650,7 +8064,7 @@ namespace
             s.mode = draw.kind == GSNativeDraw::VcsLit ? (draw.instanceCount ? 5 : 4) : 3; // native strip kinds (pipeline / merge key only)
             if (s.zte && s.ztst != 1u && s.zbp != s.fbp)
             {
-                DepthInfo &di = m_depthBufs[s.zbp];
+                DepthInfo &di = ensureDepthBuffer(s.zbp);
                 di.zpsm = s.zpsm;
                 di.fbw = s.fbw;
                 di.height = std::max<uint32_t>(di.height, std::min<uint32_t>(s.scy1 + 1u, 1024u));
@@ -8093,7 +8507,7 @@ namespace
 
         // [gta-recomp] Helper thread count for early texture decoding & mip creation:
         // 1) PS2X_HW_TEXTURE_HELPERS=N (exact number: 0 = disabled, >0 = N threads)
-        // 2) PS2X_HW_EARLY_TEXTURES: 0 off, 1 on; unset: auto based on backend (on for D3D11 & D3D12, off for Vulkan)
+        // 2) PS2X_HW_EARLY_TEXTURES: 0 off, 1 on; unset: on for D3D11/D3D12, and Vulkan when >= 6 HW threads (excludes 2-core HT)
         // 3) Auto-scaling: according to machine cores (hardware_concurrency), leaving cores for game & render threads.
         static uint32_t computeTextureHelpers(rhi::Backend backend)
         {
@@ -8106,10 +8520,11 @@ namespace
                 const char *e = std::getenv("PS2X_HW_EARLY_TEXTURES");
                 return e && *e ? (*e == '0' ? 0 : 1) : -1;
             }();
-            const bool earlyOn = early == 1 || (early < 0 && (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12));
+            const unsigned int hw = std::thread::hardware_concurrency();
+            const bool earlyOn = early == 1 || (early < 0 && (backend == rhi::Backend::D3D11 || backend == rhi::Backend::D3D12 ||
+                                                              (backend == rhi::Backend::Vulkan && hw >= 6u)));
             if (!earlyOn)
                 return 0u;
-            unsigned int hw = std::thread::hardware_concurrency();
             if (hw <= 2)
                 return 1u;
             if (hw <= 4)
@@ -8191,6 +8606,7 @@ namespace
                     }
                 else
                     frames.swap(m_queue);
+                ps2SetFramesQueued(static_cast<uint32_t>(m_queue.size()));
             }
             m_queueCv.notify_all();
             ps2NoteFramesTaken(static_cast<uint32_t>(frames.size())); // [gta-recomp] frames on their way (ps2_present.h)
@@ -8401,7 +8817,7 @@ namespace
                 s.texKey = m_bindOut.texKey;
                 if (!s.texIsRt && m_bindTouchedFrame != m_frameIndex)
                 {
-                    m_texLru[s.texKey] = m_frameIndex;
+                    touchTextureLru(s.texKey);
                     m_bindTouchedFrame = m_frameIndex;
                 }
                 return m_bindResult;
@@ -8429,18 +8845,21 @@ namespace
                 if (const UploadInfo *up = findUploadAt(t.tbp0))
                 {
                     const UploadInfo &u = *up;
-                    if (u.x == 0u && u.y == 0u && first >= u.first && last <= u.first + u.gens.size() &&
-                        (u.dpsm != t.psm || (u.dbw == t.tbw && u.w >= d.textureWidth && u.h >= d.textureHeight)))
+                    static const bool bindMemoBits = [] {
+                        const char *e = std::getenv("PS2X_HW_BINDMEMO_BITS");
+                        return !(e && e[0] == '0');
+                    }();
+                    const uint64_t uBits = uint64_t(u.w) * u.h * transferBitsPerPixel(u.dpsm);
+                    const uint64_t tBits = uint64_t(d.textureWidth) * d.textureHeight * transferBitsPerPixel(t.psm);
+                    const bool formatFits = (u.dpsm == t.psm)
+                                                ? (u.dbw == t.tbw && u.w >= d.textureWidth && u.h >= d.textureHeight)
+                                                : (!bindMemoBits || (tBits != 0u && uBits >= tBits));
+                    if (u.x == 0u && u.y == 0u && first >= u.first && last <= u.first + u.pages && formatFits &&
+                        pagesUntouched(first, last, u.writeSeq))
                     {
-                        bool untouched = true;
-                        for (uint32_t p = first; p < last && untouched; ++p)
-                            untouched = m_pageGen[p] == u.gens[p - u.first];
-                        if (untouched)
-                        {
-                            contentDeps = true;
-                            contentKeyHash = mix64(mix64(0xC0FFEE77ull, u.hash),
-                                                   u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
-                        }
+                        contentDeps = true;
+                        contentKeyHash = mix64(mix64(0xC0FFEE77ull, u.hash),
+                                               u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
                     }
                 }
             }
@@ -8481,7 +8900,7 @@ namespace
                     s.rtOy = cand.rtOy;
                     s.texKey = cand.texKey;
                     if (!s.texIsRt && cand.touchedFrame != m_frameIndex)
-                        m_texLru[s.texKey] = m_frameIndex;
+                        touchTextureLru(s.texKey);
                     cand.touchedFrame = m_frameIndex;
                     m_bindIn = in;
                     m_bindOut = s;
@@ -8677,7 +9096,12 @@ namespace
         {
             const GSTex0Reg &t = d.context.tex0;
             const uint32_t texStart = t.tbp0 * 256u;
-            if (t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S)
+            static const bool zTex = [] {
+                const char *e = std::getenv("PS2X_HW_Z_TEX");
+                return !(e && e[0] == '0');
+            }();
+            if (t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S ||
+                (zTex && (t.psm == GS_PSM_Z32 || t.psm == GS_PSM_Z24 || t.psm == GS_PSM_Z16 || t.psm == GS_PSM_Z16S)))
             {
                 // Targets can overlap in VRAM (a 640x448 buffer's tail is the next buffer's head): use the target
                 // whose base is the closest at or below the texture.
@@ -8722,37 +9146,27 @@ namespace
             {
                 const UploadInfo &u = *up;
                 if (u.dpsm == t.psm && u.dbw == t.tbw && u.x == 0u && u.y == 0u && u.w >= d.textureWidth && u.h >= d.textureHeight &&
-                    first >= u.first && last <= u.first + u.gens.size())
+                    first >= u.first && last <= u.first + u.pages && pagesUntouched(first, last, u.writeSeq))
                 {
                     contentKeyed = true;
-                    for (uint32_t p = first; p < last && contentKeyed; ++p)
-                        contentKeyed = m_pageGen[p] == u.gens[p - u.first];
-                    if (contentKeyed)
-                    {
-                        key = mix64(mix64(key ^ 0xC0FFEEull, u.hash), u.w | (uint64_t(u.h) << 16));
-                        raster = u.raster;
-                    }
+                    key = mix64(mix64(key ^ 0xC0FFEEull, u.hash), u.w | (uint64_t(u.h) << 16));
+                    raster = u.raster;
                 }
                 // [gta-recomp] step 3d: named by the raster of the upload at its base when that upload's pages hold the
                 // texture and are untouched since - in any format (VCS sends T4 as CT16 and T8 as CT32; when intact and
                 // non-RT, also content-key cross-format whole uploads so shared-page churn does not recreate GPU textures).
-                else if (u.x == 0u && u.y == 0u && first >= u.first && last <= u.first + u.gens.size())
+                else if (u.x == 0u && u.y == 0u && first >= u.first && last <= u.first + u.pages &&
+                         pagesUntouched(first, last, u.writeSeq))
                 {
-                    bool untouched = true;
-                    for (uint32_t p = first; p < last && untouched; ++p)
-                        untouched = m_pageGen[p] == u.gens[p - u.first];
-                    if (untouched)
+                    raster = u.raster;
+                    const bool directColor = t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S;
+                    const uint64_t uBits = uint64_t(u.w) * u.h * transferBitsPerPixel(u.dpsm);
+                    const uint64_t tBits = uint64_t(d.textureWidth) * d.textureHeight * transferBitsPerPixel(t.psm);
+                    if (fastUploadOpt() && !(directColor && overlapsRenderTarget(first, last)) && tBits != 0u && uBits >= tBits)
                     {
-                        raster = u.raster;
-                        const bool directColor = t.psm == GS_PSM_CT32 || t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S;
-                        const uint64_t uBits = uint64_t(u.w) * u.h * transferBitsPerPixel(u.dpsm);
-                        const uint64_t tBits = uint64_t(d.textureWidth) * d.textureHeight * transferBitsPerPixel(t.psm);
-                        if (fastUploadOpt() && !(directColor && overlapsRenderTarget(first, last)) && tBits != 0u && uBits >= tBits)
-                        {
-                            contentKeyed = true;
-                            key = mix64(mix64(key ^ 0xC0FFEEull, u.hash),
-                                        u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
-                        }
+                        contentKeyed = true;
+                        key = mix64(mix64(key ^ 0xC0FFEEull, u.hash),
+                                    u.dpsm | (uint64_t(u.dbw) << 8) | (uint64_t(u.w) << 16) | (uint64_t(u.h) << 32));
                     }
                 }
             }
@@ -8860,11 +9274,7 @@ namespace
                 // [gta-recomp] anisotropic filtering samples a mip chain: built here, on the GS stage, not on the main thread's
                 // GPU queue (PS2X_HW_CPU_MIPS=0: a render-target texture and GenerateMips each, as before)
                 const bool mipChain = wantMipChain && tc.pixels.size() == size_t(tc.w) * tc.h;
-                static const bool earlyStochastic = [] {
-                    const char *e = std::getenv("PS2X_HW_EARLY_STOCHASTIC");
-                    return !(e && *e == '0');
-                }();
-                if (earlyStochastic && makeTextureEarly(tc, mipChain, true))
+                if (earlyStochasticEnabled() && makeTextureEarly(tc, mipChain, true))
                 {
                     if (repId)
                         m_pendingReplacementStochastic[repId] = tc.early;
@@ -9010,7 +9420,7 @@ namespace
         }
 
         // [gta-recomp] a pack DDS or PNG's creation handed to the helpers (makeTextureEarly); false when they do not run
-        bool makeReplacementEarly(TexCreate &tc, const std::shared_ptr<const render::ReplacementImage> &image)
+        bool makeReplacementEarly(TexCreate &tc, const std::shared_ptr<const render::ReplacementImage> &image, bool deferStochastic = false)
         {
             rhi::Device *dev = m_earlyDevice.load(std::memory_order_acquire);
             if (!dev)
@@ -9020,6 +9430,7 @@ namespace
             job->h = tc.h;
             job->replacement = image;
             job->stochastic = tc.stochastic;
+            job->checkStochastic = deferStochastic;
             job->levels = m_anisotropy ? 16u : 1u; // level 0 alone without anisotropic filtering, which reads mips
             tc.early = job;
             {
@@ -9070,35 +9481,39 @@ namespace
                             job->hasHash = true;
                         }
                     }
-                    else if (job->levels > 1u && r.pixels.size() == size_t(job->w) * job->h)
-                    {
-                        job->minAlpha = computeMinAlpha(r.pixels);
-                        buildMipChain(r.pixels, job->w, job->h, job->mips);
-                        const void *levels[16];
-                        const uint32_t n = mipLevels(r.pixels, job->mips, job->w, job->h, levels);
-                        job->made = dev.createTextureLevels(d, levels, n);
-                        job->bytes = r.gpuBytes(true);
-                        if (job->made && !r.pixels.empty())
-                        {
-                            job->hash = render::textureHash128(r.pixels.data(), r.pixels.size() * 4u);
-                            job->contentFormat = uint32_t(job->made->desc().format);
-                            job->contentMips = job->made->desc().mipLevels;
-                            job->hasHash = true;
-                        }
-                        std::vector<uint32_t>().swap(job->mips);
-                    }
                     else
                     {
                         job->minAlpha = computeMinAlpha(r.pixels);
-                        d.mipLevels = 1;
-                        job->made = dev.createTexture(d, r.pixels.data(), job->w * 4u);
-                        job->bytes = r.gpuBytes(false);
-                        if (job->made && !r.pixels.empty())
+                        if (job->checkStochastic && job->minAlpha >= 110u)
+                            job->stochastic = isStochasticSurface(r.pixels, job->w, job->h);
+                        if (job->levels > 1u && r.pixels.size() == size_t(job->w) * job->h)
                         {
-                            job->hash = render::textureHash128(r.pixels.data(), r.pixels.size() * 4u);
-                            job->contentFormat = uint32_t(job->made->desc().format);
-                            job->contentMips = job->made->desc().mipLevels;
-                            job->hasHash = true;
+                            buildMipChain(r.pixels, job->w, job->h, job->mips);
+                            const void *levels[16];
+                            const uint32_t n = mipLevels(r.pixels, job->mips, job->w, job->h, levels);
+                            job->made = dev.createTextureLevels(d, levels, n);
+                            job->bytes = r.gpuBytes(true);
+                            if (job->made && !r.pixels.empty())
+                            {
+                                job->hash = render::textureHash128(r.pixels.data(), r.pixels.size() * 4u);
+                                job->contentFormat = uint32_t(job->made->desc().format);
+                                job->contentMips = job->made->desc().mipLevels;
+                                job->hasHash = true;
+                            }
+                            std::vector<uint32_t>().swap(job->mips);
+                        }
+                        else
+                        {
+                            d.mipLevels = 1;
+                            job->made = dev.createTexture(d, r.pixels.data(), job->w * 4u);
+                            job->bytes = r.gpuBytes(false);
+                            if (job->made && !r.pixels.empty())
+                            {
+                                job->hash = render::textureHash128(r.pixels.data(), r.pixels.size() * 4u);
+                                job->contentFormat = uint32_t(job->made->desc().format);
+                                job->contentMips = job->made->desc().mipLevels;
+                                job->hasHash = true;
+                            }
                         }
                     }
                     if (!job->made)
@@ -9162,6 +9577,7 @@ namespace
         void evictTextures()
         {
             ++m_texEvictions;
+            m_texTouchMemo.fill({});
             std::vector<std::pair<uint64_t, uint64_t>> byAge(m_texLru.begin(), m_texLru.end());
             std::sort(byAge.begin(), byAge.end(), [](auto &a, auto &b) { return a.second < b.second; });
             Frame &f = *m_frame;
@@ -9185,6 +9601,9 @@ namespace
             f.cmds.push_back({CmdType::TexDelete, static_cast<uint32_t>(f.texDeletes.size())});
             f.texDeletes.push_back(key);
             ++m_texStateVersion;
+            TexTouchSlot &slot = m_texTouchMemo[(key ^ (key >> 16)) & 1023u];
+            if (slot.key == key)
+                slot = {};
             m_texLru.erase(key);
             if (auto size = m_replacementSizes.find(key); size != m_replacementSizes.end())
             {
@@ -9230,6 +9649,7 @@ namespace
                 ++m_texStateVersion; // a new render target: textures there now come from it
                 ++m_rtVersion;
             }
+            const uint32_t prevFbw = found != m_rts.end() ? found->second.fbw : 0u;
             RtInfo &rt = found != m_rts.end() ? found->second : m_rts[fbp];
             if (fbw > rt.fbw)
                 ++m_rtVersion;
@@ -9256,18 +9676,36 @@ namespace
                                  fbw, rows, n, maxY, scissorMaxY);
                 }
             }
-            rt.pageRows = std::max(rt.pageRows, std::max<uint32_t>(rows, 1u));
+            const uint32_t newRows = std::max(rt.pageRows, std::max<uint32_t>(rows, 1u));
+            if (found == m_rts.end() || rt.fbw > prevFbw || newRows > rt.pageRows)
+            {
+                rt.pageRows = newRows;
+                markRtPages(fbp, rt.pageRows * rt.fbw);
+            }
         }
 
         void touchTransferDest()
         {
-            ++m_texStateVersion;
             const GSTransferCommand &t = m_transfer;
             uint32_t first, last;
             pageRange(t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.bitbltbuf.dpsm, t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw,
                       t.trxreg.rrh, first, last);
-            for (uint32_t p = first; p < last && p < kPages; ++p)
+            touchTransferDestRange(first, last, overlapsRenderTarget(first, last));
+        }
+
+        void touchTransferDestRange(uint32_t first, uint32_t last, bool overlapsRt)
+        {
+            ++m_texStateVersion;
+            const uint32_t hi = std::min(last, kPages);
+            const uint64_t seq = ++m_writeSeq;
+            for (uint32_t p = first; p < hi; ++p)
+            {
                 ++m_pageGen[p];
+                m_pageWriteSeq[p] = seq;
+            }
+            if (!overlapsRt)
+                return;
+            const GSTransferCommand &t = m_transfer;
             std::vector<uint16_t> written; // [gta-recomp] blocks this upload wrote (for patchTarget), filled on demand
             bool writtenKnown = false;
             auto uploadBlocks = [&]() -> const std::vector<uint16_t> & {
@@ -9279,11 +9717,12 @@ namespace
                 }
                 return written;
             };
+            bool erasedRt = false;
             // An upload over a render target: copy the uploaded rect into it (same base), copy the blocks it wrote
             // (other base), or drop the target (formats without a block layout).
             for (auto it = m_rts.begin(); it != m_rts.end();)
             {
-                const uint32_t rtFirst = it->first * 32u / 32u * 1u; // fbp is in 8 KiB pages already
+                const uint32_t rtFirst = it->first; // fbp is in 8 KiB pages already
                 const uint32_t rtLast = it->first + it->second.pageRows * it->second.fbw;
                 if (first < rtLast && last > rtFirst)
                 {
@@ -9331,6 +9770,7 @@ namespace
                         f.cmds.push_back({CmdType::RtDrop, static_cast<uint32_t>(f.rtDrops.size())});
                         f.rtDrops.push_back(it->first);
                         it = m_rts.erase(it);
+                        erasedRt = true;
                         ++m_rtVersion;
                     }
                 }
@@ -9339,6 +9779,8 @@ namespace
                     ++it;
                 }
             }
+            if (erasedRt)
+                rebuildRtPageMask();
         }
 
         // ---- state --------------------------------------------------------------------------------------------
@@ -9355,6 +9797,7 @@ namespace
         {
             if (m_frameIndex % 300u != 0u)
                 return;
+            bool shrunk = false;
             for (auto &[fbp, rt] : m_rts)
             {
                 if (rt.recentRows && rt.recentRows < rt.pageRows)
@@ -9362,11 +9805,14 @@ namespace
                     if (logDrops())
                         std::fprintf(stderr, "[gs-hw] rt fbp=%u trimmed %u -> %u page rows\n", fbp, rt.pageRows, rt.recentRows);
                     rt.pageRows = rt.recentRows;
+                    shrunk = true;
                     ++m_texStateVersion;
                     ++m_rtVersion;
                 }
                 rt.recentRows = 0;
             }
+            if (shrunk)
+                rebuildRtPageMask();
         }
 
         // [gta-recomp] Block (8x8 / 16x8 pixels) position inside a page for each of its 32 blocks, per format; false for
@@ -9540,24 +9986,35 @@ namespace
         std::unique_ptr<Frame> m_frame;
         uint64_t m_frameIndex = 0;
         uint32_t m_pageGen[kPages]{};
+        uint64_t m_pageWriteSeq[kPages]{};
+        uint64_t m_writeSeq = 1ull;
+        bool pagesUntouched(uint32_t first, uint32_t last, uint64_t seq) const
+        {
+            const uint32_t hi = std::min(last, kPages);
+            for (uint32_t p = first; p < hi; ++p)
+                if (m_pageWriteSeq[p] != seq)
+                    return false;
+            return true;
+        }
         static constexpr size_t kUploadTableSize = 8192u;
         struct UploadRecord // [gta-recomp] last whole-transfer upload per destination (see UploadImage)
         {
             bool valid = false;
+            uint32_t pages = 0;
             uint64_t key = 0;
             uint64_t hash = 0;
             uint32_t first = 0;
-            SmallInlineVec<uint32_t, 16> gens;
+            uint64_t writeSeq = 0;
         };
         std::vector<UploadRecord> m_fastUploads = std::vector<UploadRecord>(kUploadTableSize);
         std::unordered_map<uint64_t, UploadRecord> m_uploads;
         struct UploadInfo // [gta-recomp] last whole upload per base pointer (content-keyed textures)
         {
             uint64_t hash = 0;
-            uint32_t dbw = 0, dpsm = 0, x = 0, y = 0, w = 0, h = 0, first = 0;
+            uint64_t writeSeq = 0;
+            uint32_t dbw = 0, dpsm = 0, x = 0, y = 0, w = 0, h = 0, first = 0, pages = 0;
             uint32_t raster = 0; // [gta-recomp] the game's raster it sent (RAM address), 0 unknown
             bool valid = false;
-            SmallInlineVec<uint32_t, 16> gens;
         };
         uint64_t m_texNamed = 0, m_texUnnamed = 0; // [gta-recomp] textures made, by whether their raster is known
         uint64_t m_bindCalls = 0, m_bindRepeats = 0, m_bindLookups = 0, m_bindLookupHits = 0; // [gta-recomp] PS2X_HW_UPSTATS
@@ -9591,6 +10048,9 @@ namespace
         std::unordered_map<uint64_t, MeshLruEntry> m_meshLru; // [gta-recomp] native draws' meshes: key -> last frame + world size
         uint64_t m_worldArenaVerts = 0;
         std::unordered_map<uint32_t, RtInfo> m_rts;       // fbp -> extent (game thread's view)
+        std::array<uint64_t, kPages / 64u> m_rtPageMask{};
+        bool m_rtOverflow = false;
+        bool m_cpuTransferDirty = false;
         struct TexBindInput // [gta-recomp] bindTexture cache (see there)
         {
             uint64_t version;
@@ -9620,27 +10080,39 @@ namespace
         uint64_t m_texEvictions = 0; // [gta-recomp] evictTextures ran: bindTexture's memo
         uint64_t m_bindMemoHits = 0, m_bindMemoMisses = 0;
         PendingDeque<PendingUpload> m_pendingUploads;     // [gta-recomp] lazy uploads, in submission order
+        struct TexTouchSlot
+        {
+            uint64_t key = 0;
+            uint64_t frame = 0;
+        };
+        std::array<TexTouchSlot, 1024u> m_texTouchMemo{};
+        void touchTextureLru(uint64_t key)
+        {
+            if (m_frameIndex != 0ull)
+            {
+                TexTouchSlot &slot = m_texTouchMemo[(key ^ (key >> 16)) & 1023u];
+                if (slot.key == key && slot.frame == m_frameIndex)
+                    return;
+                slot.key = key;
+                slot.frame = m_frameIndex;
+            }
+            m_texLru[key] = m_frameIndex;
+        }
         uint32_t m_gifSlotPins[ps2_upload_cache::kGifSlots]{};
         uint64_t m_deferPinned = 0, m_deferCopied = 0;
         uint64_t m_pendingFrontId = 0;                    // id of m_pendingUploads.front()
         std::vector<uint16_t> m_blockPending = std::vector<uint16_t>(kBlocks, 0u); // queued uploads touching each block
         std::vector<uint64_t> m_blockLastWriter = std::vector<uint64_t>(kBlocks, UINT64_MAX); // latest queued writer per block
         static constexpr uint64_t kMultiWriter = UINT64_MAX - 1ull;
-        struct RectBlocksMemo
-        {
-            uint32_t psm = 0, bp = 0, bw = 0, x = 0, y = 0, w = 0, h = 0;
-            bool valid = false;
-            std::vector<uint16_t> touched, full;
-        };
-        std::array<RectBlocksMemo, 128u> m_rectBlocksMemo;
         std::vector<uint64_t> m_soleBlockWriter = std::vector<uint64_t>(kBlocks, UINT64_MAX);
+        std::vector<uint64_t> m_dbpLastPending = std::vector<uint64_t>(kBlocks, UINT64_MAX);
         std::vector<std::vector<uint64_t>> m_blockWriters = std::vector<std::vector<uint64_t>>(kBlocks); // their ids
         // ids of every queued upload touching each block, also after a later one overwrote it completely (m_blockWriters
         // forgets those) - materializeBlocks' index; ids of uploads no longer queued are pruned when met
         std::vector<std::vector<uint64_t>> m_blockUploads = std::vector<std::vector<uint64_t>>(kBlocks);
         std::vector<uint16_t> m_scratchWork;
         std::vector<size_t> m_scratchTakeList;
-        std::vector<uint16_t> m_scratchTouched, m_scratchFull, m_scratchRead;
+        std::vector<uint16_t> m_scratchRead;
         std::vector<uint32_t> m_touchedStamp = std::vector<uint32_t>(kBlocks, 0u);
         uint32_t m_touchedGen = 0;
         struct ClutRepeatState
@@ -9651,12 +10123,88 @@ namespace
         } m_lastClut;
         static constexpr size_t kMeshSeenSize = 32768u;
         std::vector<uint64_t> m_meshSeen = std::vector<uint64_t>(kMeshSeenSize, 0ull);
-        std::unordered_set<uint64_t> m_mergeParticipants;
+        static constexpr size_t kMergeRingSize = 131072u; // power-of-two flat set replacing unordered_set node churn
+        std::vector<uint64_t> m_mergeRing = std::vector<uint64_t>(kMergeRingSize, 0ull);
+        size_t m_mergeRingCount = 0;
+        bool m_mergeRingHasZero = false;
+        bool isMergeParticipant(uint64_t key) const
+        {
+            if (key == 0ull)
+                return m_mergeRingHasZero;
+            size_t idx = static_cast<size_t>(mix64(key, 0ull) & (kMergeRingSize - 1u));
+            while (const uint64_t cur = m_mergeRing[idx])
+            {
+                if (cur == key)
+                    return true;
+                idx = (idx + 1u) & (kMergeRingSize - 1u);
+            }
+            return false;
+        }
+        uint64_t m_lastMergeKey[2]{0ull, 0ull};
+        uint32_t m_lastMergeKeyIdx = 0;
         void noteMergeParticipant(uint64_t key)
         {
-            if (m_mergeParticipants.size() >= 65536u)
-                m_mergeParticipants.clear();
-            m_mergeParticipants.insert(key);
+            static const bool safeMergeRing = [] {
+                const char *e = std::getenv("PS2X_HW_MERGE_RING_SAFE");
+                return !(e && e[0] == '0');
+            }();
+            if (key == 0ull)
+            {
+                m_mergeRingHasZero = true;
+                return;
+            }
+            if (key == m_lastMergeKey[0] || key == m_lastMergeKey[1])
+                return;
+            if (m_mergeRingCount >= 65536u)
+            {
+                if (safeMergeRing)
+                {
+                    // [gta-recomp] Keep merge-participant tracking for keys still resident in m_meshLru on rollover
+                    // and reset the 2-entry fast cache so HasCachedMesh() never hits falsely on a merged part.
+                    std::vector<uint64_t> keep;
+                    keep.reserve(std::min<size_t>(m_meshLru.size(), 49152u));
+                    for (const uint64_t k : m_mergeRing)
+                    {
+                        if (k != 0ull && m_meshLru.find(k) != m_meshLru.end())
+                        {
+                            keep.push_back(k);
+                            if (keep.size() >= 49152u)
+                                break;
+                        }
+                    }
+                    const bool keepZero = m_mergeRingHasZero && m_meshLru.find(0ull) != m_meshLru.end();
+                    std::fill(m_mergeRing.begin(), m_mergeRing.end(), 0ull);
+                    m_mergeRingCount = 0;
+                    m_mergeRingHasZero = keepZero;
+                    m_lastMergeKey[0] = 0ull;
+                    m_lastMergeKey[1] = 0ull;
+                    for (const uint64_t k : keep)
+                    {
+                        size_t kIdx = static_cast<size_t>(mix64(k, 0ull) & (kMergeRingSize - 1u));
+                        while (m_mergeRing[kIdx] != 0ull)
+                            kIdx = (kIdx + 1u) & (kMergeRingSize - 1u);
+                        m_mergeRing[kIdx] = k;
+                        ++m_mergeRingCount;
+                    }
+                }
+                else
+                {
+                    std::fill(m_mergeRing.begin(), m_mergeRing.end(), 0ull);
+                    m_mergeRingCount = 0;
+                    m_mergeRingHasZero = false;
+                }
+            }
+            m_lastMergeKey[m_lastMergeKeyIdx] = key;
+            m_lastMergeKeyIdx ^= 1u;
+            size_t idx = static_cast<size_t>(mix64(key, 0ull) & (kMergeRingSize - 1u));
+            while (const uint64_t cur = m_mergeRing[idx])
+            {
+                if (cur == key)
+                    return;
+                idx = (idx + 1u) & (kMergeRingSize - 1u);
+            }
+            m_mergeRing[idx] = key;
+            ++m_mergeRingCount;
         }
         uint64_t m_clutSkipRepeat = 0;
         uint64_t m_meshHits = 0, m_meshPromoted = 0, m_meshTransientFirstSeen = 0, m_meshEvicts = 0;
@@ -9671,7 +10219,24 @@ namespace
         uint64_t m_decodeCrossFormat = 0, m_decodeFromVram = 0, m_decodeFast = 0;
         std::vector<int32_t> m_scratchPixelAt; // decodeFromQueuedUpload: upload pixel index by VRAM address
         uint64_t m_lazyWhy[4]{}; // what forced queued uploads out: clut load, texture decode, direct upload, other
-        std::unordered_map<uint32_t, DepthInfo> m_depthBufs; // zbp -> format / width
+        std::vector<DepthEntry> m_depthBufs; // zbp -> format / width (typically 1..4 entries)
+        size_t m_lastDepthIdx = SIZE_MAX;
+        DepthInfo &ensureDepthBuffer(uint32_t zbp)
+        {
+            if (m_lastDepthIdx < m_depthBufs.size() && m_depthBufs[m_lastDepthIdx].zbp == zbp)
+                return m_depthBufs[m_lastDepthIdx].info;
+            for (size_t i = 0; i < m_depthBufs.size(); ++i)
+            {
+                if (m_depthBufs[i].zbp == zbp)
+                {
+                    m_lastDepthIdx = i;
+                    return m_depthBufs[i].info;
+                }
+            }
+            m_lastDepthIdx = m_depthBufs.size();
+            m_depthBufs.push_back({zbp, DepthInfo{}});
+            return m_depthBufs.back().info;
+        }
 
         std::mutex m_queueMutex;
         std::condition_variable m_queueCv;
@@ -9738,6 +10303,16 @@ namespace
     public:
         bool showing3d() const override { return m_shownWide.load(std::memory_order_relaxed); }
 
+        bool waitQueuedFrame(uint32_t maxWaitUs) override
+        {
+            std::unique_lock<std::mutex> lock(m_queueMutex);
+            if (!m_queue.empty())
+                return true;
+            if (maxWaitUs == 0u)
+                return false;
+            return ps2x::waitFor(m_queueCv, lock, std::chrono::microseconds(maxWaitUs), [&] { return !m_queue.empty(); });
+        }
+
         // [gta-recomp] The recording side's guess whether the frame is shown wide, for the draws squeezed into the
         // buffer itself (the HUD layer's squeeze waits for decideShape): m_showing3d when the frame first asks, kept for
         // the whole frame.
@@ -9767,4 +10342,10 @@ std::string gsHwDrawSourceReport(bool reset) // [gta-recomp]
 {
     std::lock_guard<std::mutex> lock(g_drawSourcesMutex);
     return g_drawSources.report(reset);
+}
+
+bool gsHwWaitQueuedFrame(uint32_t maxWaitUs)
+{
+    GSHwPresenter *hw = g_activeHwBackend.load(std::memory_order_acquire);
+    return hw && hw->waitQueuedFrame(maxWaitUs);
 }
