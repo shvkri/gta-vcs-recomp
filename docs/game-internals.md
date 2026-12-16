@@ -616,6 +616,15 @@ disassembly with names from `game/vcs/functions.csv`), `tools/vudis.py` (VU micr
         eight `512 ms` phase bins over the `4096 ms` cycle (`startMs != 0`). Measured across `30 / 100 / 144` steps/s,
         dry->rain recovery, and Hurricane (Vulkan): `mean ~12` near-camera streaks, `sd 1.3-1.9`, `min 7-10`,
         `max 15-17`, `le2 = 0`, `ge25 = 0`.
+      - **Rain streak wrapping (`renderRainStreaks`, `VCS_RAIN_WRAP=0` disables):** PS2 spawns streaks at
+        `camPos (0x6F4500) + 6 * camFront (0x6F44E0) + playerSpeed * 54 +- 5.12 m` and renders them at
+        `origin + vel * ((nowMs - startMs) / 1024)`. When running (`+4.86 m` lead + `1.5 m` camera lead), all new
+        streaks spawn ahead of Vic, turning the camera leaves all active slots behind the camera, and binning new
+        spawns into older phases without compensating `z` pushed `~5/8` of slots underground immediately. `wrapRainSlot`
+        wraps active streaks horizontally around `(pedPos + 2.5 * camFrontXY)` (`+-7.5 m` on foot, else `camPos + 6 *
+        camFrontXY +- 9 m`) and vertically within `+-8 m` of `pedZ + 1.5` (or `camZ + 1`) via `std::remainder`, both
+        before rendering and after binning/spawning (`FUN_00486838 + 0x3378 > 0`, `0x4CD11C`, `0x4CD144 <= 0`, and
+        `0x6F4DEC > 1.75` still leave slots untouched).
     - **HUD flash & radio logo counters** (`gothamor#180`, fixed 2026-11-24, `vcs_effects_timing.cpp` 13):
       - `FUN_0018BBE0` (called from `0x21F730`, followed unconditionally by `FUN_00104AF8` at `0x21F74C`) ticks 1-per-frame byte/word counters: `0x486162` (settle `10->0`), `obj+0x5F0` (delay `1->0`), `0x486161` (fade `5->0`), and `0x486160` (show `60->0`), resetting to `(0, 5, 10)` whenever `FUN_0031C310(*(0x48F374))` (`uiObj+0x2A78 != 0`, e.g. a help box) is active. Held off 30 Hz PS2 ticks (`!c.tick`), skipping restore if `uiObj+0x2A78 != 0`.
       - `FUN_0031E3F8` (followed unconditionally by `FUN_0031FDF0` at `0x31C7A4`) decrements `0x488640` (`50->0`, breath/armour flash) and `FUN_0031FFF0` (followed unconditionally by `FUN_00320710` at `0x31C7C8`) decrements `0x488654` (`100->0`, HUD value-change flash). Both held off 30 Hz PS2 ticks (`!c.tick`).

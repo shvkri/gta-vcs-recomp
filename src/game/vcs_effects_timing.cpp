@@ -38,11 +38,14 @@
 //    and vanished. Even at 30 Hz (1-in-16 per tick -> ~0.5 s spawn spread), all 35 still spawn in one tight cluster on
 //    rain start / interior / pause resume and stay out of camera range for ~2.5 s of every 4.1 s cycle for 30-60 s.
 //    The roll fails between ticks AND `renderRainStreaks` staggers any synchronized burst across the 4096 ms lifetime
-//    (VCS_RAIN_STAGGER=0 disables the stagger while keeping the 30 Hz roll).
+//    (VCS_RAIN_STAGGER=0 disables the stagger while keeping the 30 Hz roll) and keeps streaks wrapped around the
+//    player / camera view so they do not stay ahead of a moving player, disappear below view, or vanish when looking
+//    around (VCS_RAIN_WRAP=0 disables wrapping).
 //
 // rand (FUN_00408058, Park-Miller: seed 0x48A5B8 x 16807 mod 2^31 - 1) is replaced by the same computation, which
 // does what is said above for the listed return addresses only.
 // VCS_EFFECTS_TIMING=0 leaves all of it per frame; VCS_RAIN_STAGGER=0 disables streak phase staggering;
+// VCS_RAIN_WRAP=0 disables rain streak volume wrapping;
 // VCS_EFFECTS_LOG=1 prints lightning bursts and cloud rotation every 30 s of real time.
 #include "game/vcs_effects_timing.h"
 
@@ -94,6 +97,14 @@ namespace vcs
         {
             static const bool on = [] {
                 const char *v = std::getenv("VCS_RAIN_STAGGER");
+                return !(v && v[0] == '0');
+            }();
+            return enabled() && on;
+        }
+        bool rainWrapEnabled()
+        {
+            static const bool on = [] {
+                const char *v = std::getenv("VCS_RAIN_WRAP");
                 return !(v && v[0] == '0');
             }();
             return enabled() && on;
@@ -481,25 +492,102 @@ namespace vcs
             return best;
         }
 
+        struct RainVolume
+        {
+            float cx, cy, refZ, halfSpan, halfZ;
+        };
+
+        bool rainSkipped(const uint8_t *rdram)
+        {
+            if (rd<uint32_t>(rdram, 0x004CD11Cu) != 0u || rd<float>(rdram, 0x004CD144u) <= 0.0f ||
+                rd<float>(rdram, 0x006F4DECu) > 1.75f)
+                return true;
+            const uint32_t tc = rd<uint32_t>(rdram, 0x00486838u);
+            return tc >= 0x00100000u && tc < 0x02000000u && rd<float>(rdram, tc + 0x3378u) > 0.0f;
+        }
+
+        // PS2 spawns streaks at camPos + 6 * camFront + 54 * playerSpeed +- 5.12 m, leaving running players dry behind
+        // the spawn box and emptying the view when turning the camera or while streaks spend ~2.7 s underground.
+        RainVolume computeRainVolume(const uint8_t *rdram)
+        {
+            const float camX = rd<float>(rdram, 0x006F4500u);
+            const float camY = rd<float>(rdram, 0x006F4504u);
+            const float camZ = rd<float>(rdram, 0x006F4508u);
+            float fx = rd<float>(rdram, 0x006F44E0u);
+            float fy = rd<float>(rdram, 0x006F44E4u);
+            const float fh = std::hypot(fx, fy);
+            if (fh > 1e-4f)
+            {
+                fx /= fh;
+                fy /= fh;
+            }
+            else
+            {
+                fx = 1.0f;
+                fy = 0.0f;
+            }
+            const uint32_t ped = rd<uint32_t>(rdram, 0x004E4910u);
+            if (ped >= 0x00100000u && ped < 0x02000000u && rd<uint32_t>(rdram, ped + 0x480u) == 0u)
+            {
+                const float px = rd<float>(rdram, ped + 0x30u);
+                const float py = rd<float>(rdram, ped + 0x34u);
+                const float pz = rd<float>(rdram, ped + 0x38u);
+                const float dx = px - camX, dy = py - camY, dz = pz - camZ;
+                if (dx * dx + dy * dy + dz * dz < 225.0f)
+                    return {px + 2.5f * fx, py + 2.5f * fy, pz + 1.5f, 7.5f, 8.0f};
+            }
+            return {camX + 6.0f * fx, camY + 6.0f * fy, camZ + 1.0f, 9.0f, 8.0f};
+        }
+
+        void wrapRainSlot(uint8_t *rdram, uint32_t slot, uint32_t nowMs, const RainVolume &v)
+        {
+            const uint32_t base = kRainStreaks + slot * kRainStreakStride;
+            const uint32_t startMs = rd<uint32_t>(rdram, base + 0x18u);
+            if (startMs == 0u || nowMs - startMs > kRainStreakLifetimeMs)
+                return;
+            // Match RenderRainStreaks' age scale (1 / 1024 s) so wrapped origins introduce zero drift.
+            const float ageSec = static_cast<float>(nowMs - startMs) * (1.0f / 1024.0f);
+            const float vx = rd<float>(rdram, base + 0x0Cu);
+            const float vy = rd<float>(rdram, base + 0x10u);
+            const float vz = rd<float>(rdram, base + 0x14u);
+            const float wx = rd<float>(rdram, base + 0x00u) + vx * ageSec;
+            const float wy = rd<float>(rdram, base + 0x04u) + vy * ageSec;
+            const float wz = rd<float>(rdram, base + 0x08u) + vz * ageSec;
+            if (std::fabs(wx - v.cx) > v.halfSpan)
+                wr<float>(rdram, base + 0x00u, (v.cx + std::remainder(wx - v.cx, 2.0f * v.halfSpan)) - vx * ageSec);
+            if (std::fabs(wy - v.cy) > v.halfSpan)
+                wr<float>(rdram, base + 0x04u, (v.cy + std::remainder(wy - v.cy, 2.0f * v.halfSpan)) - vy * ageSec);
+            if (std::fabs(wz - v.refZ) > v.halfZ)
+                wr<float>(rdram, base + 0x08u, (v.refZ + std::remainder(wz - v.refZ, 2.0f * v.halfZ)) - vz * ageSec);
+        }
+
         PS2_GUEST_CC void renderRainStreaks(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            if (!rainStaggerEnabled())
+            const bool staggerOn = rainStaggerEnabled();
+            const bool wrapOn = rainWrapEnabled();
+            if (!staggerOn && !wrapOn)
             {
                 g_origRainStreaks(rdram, ctx, runtime);
                 return;
             }
+            const bool skip = rainSkipped(rdram);
+            const uint32_t nowMs = rd<uint32_t>(rdram, kGameClock);
+            const RainVolume vol = wrapOn && !skip ? computeRainVolume(rdram) : RainVolume{};
             uint32_t beforeStart[kRainStreakCount];
             for (uint32_t i = 0u; i < kRainStreakCount; ++i)
+            {
+                if (wrapOn && !skip)
+                    wrapRainSlot(rdram, i, nowMs, vol);
                 beforeStart[i] = rd<uint32_t>(rdram, kRainStreaks + i * kRainStreakStride + 0x18u);
+            }
 
             g_origRainStreaks(rdram, ctx, runtime);
 
             // RenderRainStreaks skips its loop when paused, dry, or indoors; avoid disturbing idle slots then.
-            if (rd<uint32_t>(rdram, 0x004CD11Cu) != 0u || rd<float>(rdram, 0x004CD144u) <= 0.0f ||
-                rd<float>(rdram, 0x006F4DECu) > 1.75f)
+            if (skip)
                 return;
 
-            const uint32_t nowMs = rd<uint32_t>(rdram, kGameClock);
+            const uint32_t afterNowMs = rd<uint32_t>(rdram, kGameClock);
             uint32_t bins[kRainBinCount] = {};
             int32_t slotBin[kRainStreakCount];
             bool spawnedNow[kRainStreakCount] = {};
@@ -509,9 +597,11 @@ namespace vcs
                 const uint32_t s = rd<uint32_t>(rdram, kRainStreaks + i * kRainStreakStride + 0x18u);
                 spawnedNow[i] = (beforeStart[i] == 0u && s != 0u);
                 anySpawn |= spawnedNow[i];
-                if (s != 0u && nowMs - s <= kRainStreakLifetimeMs)
+                if (wrapOn && spawnedNow[i])
+                    wrapRainSlot(rdram, i, afterNowMs, vol);
+                if (s != 0u && afterNowMs - s <= kRainStreakLifetimeMs)
                 {
-                    const uint32_t b = std::min((nowMs - s) / kRainBinMs, kRainBinCount - 1u);
+                    const uint32_t b = std::min((afterNowMs - s) / kRainBinMs, kRainBinCount - 1u);
                     slotBin[i] = static_cast<int32_t>(b);
                     ++bins[b];
                 }
@@ -520,6 +610,9 @@ namespace vcs
                     slotBin[i] = -1;
                 }
             }
+
+            if (!staggerOn)
+                return;
 
             if (anySpawn)
             {
@@ -530,7 +623,9 @@ namespace vcs
                     const uint32_t best = pickEmptiestRainBin(bins, i, 0u);
                     if (bins[0] > bins[best] + 1u)
                     {
-                        assignRainBin(rdram, i, nowMs, best, bins, 0);
+                        assignRainBin(rdram, i, afterNowMs, best, bins, 0);
+                        if (wrapOn)
+                            wrapRainSlot(rdram, i, afterNowMs, vol);
                         slotBin[i] = static_cast<int32_t>(best);
                     }
                 }
@@ -555,7 +650,9 @@ namespace vcs
                     const uint32_t best = pickEmptiestRainBin(bins, i, 3u);
                     if (bins[b] > bins[best] + 2u)
                     {
-                        assignRainBin(rdram, i, nowMs, best, bins, b);
+                        assignRainBin(rdram, i, afterNowMs, best, bins, b);
+                        if (wrapOn)
+                            wrapRainSlot(rdram, i, afterNowMs, vol);
                         slotBin[i] = static_cast<int32_t>(best);
                     }
                 }
