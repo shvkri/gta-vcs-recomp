@@ -39,6 +39,35 @@ namespace platform
         std::atomic<bool> g_mouseOver{false};
         std::array<std::atomic<bool>, GAMEPAD_BUTTON_COUNT> g_padButtons{};
         std::array<std::atomic<float>, AXIS_COUNT> g_padAxes{};
+        std::array<std::array<float, 3>, 2> g_leftStickHist{};
+        uint8_t g_leftStickSamples = 0;
+
+        float filterLeftAxis(int axis, float v)
+        {
+            static const bool enabled = [] {
+                const char *e = std::getenv("VCS_STICK_FILTER");
+                return !(e && e[0] == '0');
+            }();
+            if (!enabled)
+                return v;
+            auto &h = g_leftStickHist[axis];
+            if (g_leftStickSamples < 3)
+            {
+                h[0] = h[1] = h[2] = v;
+                return v;
+            }
+            h[0] = h[1];
+            h[1] = h[2];
+            h[2] = v;
+            const float a = h[0], b = h[1], c = h[2];
+            return std::max(std::min(a, b), std::min(std::max(a, b), c));
+        }
+
+        void resetStickFilter()
+        {
+            g_leftStickHist = {};
+            g_leftStickSamples = 0;
+        }
         std::atomic<bool> g_padConnected{false};
         std::atomic<int> g_padFamily{0}; // GamepadFamily
         SDL_Gamepad *g_gamepad = nullptr;
@@ -193,6 +222,7 @@ namespace platform
             g_gamepad = SDL_OpenGamepad(id);
             if (g_gamepad)
             {
+                resetStickFilter();
                 noteGamepadCaps();
                 std::fprintf(stderr, "[platform] gamepad: %s%s%s\n", SDL_GetGamepadName(g_gamepad),
                              g_padHasLED.load(std::memory_order_relaxed) ? " [light bar]" : "",
@@ -220,9 +250,17 @@ namespace platform
                 g_padButtons[b].store(g_gamepad && SDL_GetGamepadButton(g_gamepad, kButtons[b]), std::memory_order_relaxed);
             for (int a = 0; a < AXIS_COUNT; ++a)
             {
-                const float v = g_gamepad ? SDL_GetGamepadAxis(g_gamepad, kAxes[a]) / 32767.0f : 0.0f;
-                g_padAxes[a].store(v < -1.0f ? -1.0f : v, std::memory_order_relaxed);
+                float v = g_gamepad ? SDL_GetGamepadAxis(g_gamepad, kAxes[a]) / 32767.0f : 0.0f;
+                if (v < -1.0f)
+                    v = -1.0f;
+                if (g_gamepad && (a == AXIS_LEFT_X || a == AXIS_LEFT_Y))
+                    v = filterLeftAxis(a, v);
+                g_padAxes[a].store(v, std::memory_order_relaxed);
             }
+            if (!g_gamepad)
+                resetStickFilter();
+            else if (g_leftStickSamples < 3)
+                ++g_leftStickSamples;
         }
 
         // The monitor `p` was on: the one with its name and desktop origin, else its name, else its origin (renamed by a
@@ -595,6 +633,7 @@ namespace platform
                 {
                     SDL_CloseGamepad(g_gamepad);
                     g_gamepad = nullptr;
+                    resetStickFilter();
                     noteGamepadCaps(); // reset the light bar / trigger caps until another pad opens
                     int count = 0;
                     if (SDL_JoystickID *ids = SDL_GetGamepads(&count))

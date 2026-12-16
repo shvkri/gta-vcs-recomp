@@ -130,6 +130,10 @@ namespace vcs::input
                                                        // the pitch limits up / down
         constexpr uint32_t kCamIndoors = 0x00489F7Cu;  // the table indoors when neither 0 nor 4 (FUN_0029dab0)
         constexpr uint32_t kFrameCounter = 0x004CD124u; // CTimer::m_FrameCounter
+        constexpr float kLeftAxialDeadzone = 0.12f;     // cardinal corridor when driving or single-axis key+pad
+        constexpr float kDefaultCardinalConeDeg = 20.0f; // on-foot angular snap cone around N/S/E/W
+        bool g_leftEuroEnabled = true;                  // VCS_LEFT_EURO
+        float g_cardinalConeDeg = kDefaultCardinalConeDeg; // VCS_CARDINAL_CONE
         constexpr uint32_t kUserPause = 0x004CD2ACu;   // CTimer::m_UserPause (the pause menu), m_CodePause: bytes
         constexpr uint32_t kCodePause = 0x004CD11Cu;
         uint8_t *g_rdram = nullptr;
@@ -344,6 +348,110 @@ namespace vcs::input
             y *= k;
         }
 
+        // Small per-axis deadzone around the cardinals so thumb wobble when pushing straight doesn't veer off course,
+        // without restoring the PS2's huge +-42 (33%) deadzone that eats shallow diagonals.
+        float axialDeadzone(float v, float dz)
+        {
+            const float a = std::fabs(v);
+            if (a <= dz || dz >= 0.99f)
+                return 0.0f;
+            const float s = (a - dz) / (1.0f - dz);
+            return v < 0.0f ? -s : s;
+        }
+
+        // On-foot angular cardinal cone around N/S/E/W with smooth ease-in from 0 deg at `coneDeg` to 45 deg at 45 deg.
+        // Preserves vector magnitude `r` at all tilts so slow diagonal walking works while straight ahead stays locked.
+        void cardinalCone(float &x, float &y, float coneDeg)
+        {
+            const float r = std::sqrt(x * x + y * y);
+            if (r <= 0.0f || coneDeg <= 0.0f || coneDeg >= 44.0f)
+                return;
+            const float ax = std::fabs(x), ay = std::fabs(y);
+            constexpr float kRadToDeg = 180.0f / 3.14159265f;
+            constexpr float kPiOver4 = 3.14159265f * 0.25f;
+            const float degY = std::atan2(ax, ay) * kRadToDeg;
+            const float card = std::min(degY, 90.0f - degY);
+            float mappedRad = 0.0f;
+            if (card > coneDeg)
+            {
+                const float u = std::clamp((card - coneDeg) / (45.0f - coneDeg), 0.0f, 1.0f);
+                mappedRad = u * (0.35f + 0.65f * u) * kPiOver4;
+            }
+            if (ax <= ay)
+            {
+                x = mappedRad > 0.0f ? std::copysign(r * std::sin(mappedRad), x) : 0.0f;
+                y = std::copysign(r * std::cos(mappedRad), y);
+            }
+            else
+            {
+                x = std::copysign(r * std::cos(mappedRad), x);
+                y = mappedRad > 0.0f ? std::copysign(r * std::sin(mappedRad), y) : 0.0f;
+            }
+        }
+
+        struct OneEuroAxis
+        {
+            bool init = false;
+            float lastX = 0.0f;
+            float y = 0.0f;
+            float dy = 0.0f;
+
+            static float alpha(float dt, float cutoff)
+            {
+                const float tau = 1.0f / (2.0f * 3.14159265f * cutoff);
+                return 1.0f / (1.0f + tau / std::max(dt, 1e-4f));
+            }
+
+            float filter(float x, float dt)
+            {
+                constexpr float kMinCutoff = 2.5f;
+                constexpr float kBeta = 0.20f;
+                constexpr float kDerivCutoff = 4.0f;
+                if (!init)
+                {
+                    init = true;
+                    lastX = y = x;
+                    dy = 0.0f;
+                    return x;
+                }
+                const float dx = (x - lastX) / std::max(dt, 1e-4f);
+                lastX = x;
+                dy += alpha(dt, kDerivCutoff) * (dx - dy);
+                const float cutoff = kMinCutoff + kBeta * std::fabs(dy);
+                y += alpha(dt, cutoff) * (x - y);
+                return y;
+            }
+        };
+
+        struct LeftStickFilter
+        {
+            std::chrono::steady_clock::time_point last{};
+            uint32_t frame = 0;
+            bool active = false;
+            OneEuroAxis x, y;
+            float outX = 0.0f, outY = 0.0f;
+
+            void reset() { *this = {}; }
+
+            void update(uint32_t curFrame, std::chrono::steady_clock::time_point now, float inX, float inY)
+            {
+                const float dt = last.time_since_epoch().count()
+                                     ? std::chrono::duration<float>(now - last).count()
+                                     : 0.0f;
+                if (!active || curFrame != frame || dt >= 0.25f)
+                {
+                    last = now;
+                    frame = curFrame;
+                    if (!active || dt >= 0.25f)
+                        x = y = {};
+                    active = true;
+                    const float step = std::clamp(dt > 0.0f ? dt : (1.0f / 60.0f), 0.004f, 0.05f);
+                    outX = x.filter(inX, step);
+                    outY = y.filter(inY, step);
+                }
+            }
+        } g_leftFilter;
+
         uint8_t toByte(float v)
         {
             v = std::clamp(v, -1.0f, 1.0f);
@@ -414,8 +522,11 @@ namespace vcs::input
             uint16_t padBits = 0, keyBits = 0; // the buttons the gamepad / the keyboard and mouse pressed (the triggers'
                                                // schemes take the pad's own Cross / Square / Circle over, below)
             float padRx = 0.0f, padRy = 0.0f;
+            const auto now = ps2x::hostNow();
+            const uint32_t frame = g_rdram ? rd32(kFrameCounter) : 0;
             bool padUsed = false, keysUsed = false; // the player's device this read (lastDevice)
-            if (padConnected(physical) && !freeCamera)
+            const bool havePad = padConnected(physical) && !freeCamera;
+            if (havePad)
             {
                 // Any button, radial stick deflection past deadzone + margin, or trigger past m.trigger: gamepad is in use
                 for (int b = 0; b < GAMEPAD_BUTTON_COUNT && !padUsed; ++b)
@@ -448,7 +559,6 @@ namespace vcs::input
                     std::swap(lx, rx);
                     std::swap(ly, ry);
                 }
-                deadzone(lx, ly, m.deadzoneLeft);
                 deadzone(rx, ry, m.deadzoneRight);
                 rx *= (m.invertX ? -1.0f : 1.0f) * m.cameraScale;
                 ry *= (m.invertY ? -1.0f : 1.0f) * m.cameraScale;
@@ -460,6 +570,27 @@ namespace vcs::input
             // drives the Driving keys apply, and other bindings of the same keys do not (W accelerates, not also the
             // stick).
             const GameState game = gameState();
+            if (havePad)
+            {
+                if (physical && g_leftEuroEnabled)
+                {
+                    g_leftFilter.update(frame, now, lx, ly);
+                    if (!game.driving)
+                    {
+                        lx = g_leftFilter.outX;
+                        ly = g_leftFilter.outY;
+                    }
+                }
+                else
+                {
+                    g_leftFilter.reset();
+                }
+                deadzone(lx, ly, m.deadzoneLeft);
+            }
+            else
+            {
+                g_leftFilter.reset();
+            }
             const bool blocked = ps2control::gameInputBlocked() || freeCamera;
             const bool gameplayPad = !blocked && !game.paused && !frontend::open();
             // "Shoot with the triggers": L2 is the aim button on foot, so free aim must key off it too (it reaches the
@@ -535,11 +666,31 @@ namespace vcs::input
                 else if (!walk)
                 {
                     // Compensate PS2's per-axis +-42 square deadzone on analog gamepad left stick so diagonal walks
-                    // and shallow angles past m.deadzoneLeft aren't eaten or snapped to cardinals.
-                    if (!keyLeftX && lx != 0.0f)
-                        lx = stickTarget(lx);
-                    if (!keyLeftY && ly != 0.0f)
-                        ly = stickTarget(ly);
+                    // and shallow angles past m.deadzoneLeft aren't eaten. On foot, snap inside the cardinal cone
+                    // around N/S/E/W so natural thumb lean & stick wobble don't drift or zig-zag when pushing straight.
+                    if (!game.driving && !keyLeftX && !keyLeftY && g_cardinalConeDeg > 0.0f && (lx != 0.0f || ly != 0.0f))
+                    {
+                        cardinalCone(lx, ly, g_cardinalConeDeg);
+                        if (lx != 0.0f)
+                            lx = stickTarget(lx);
+                        if (ly != 0.0f)
+                            ly = stickTarget(ly);
+                    }
+                    else
+                    {
+                        if (!keyLeftX && lx != 0.0f)
+                        {
+                            lx = axialDeadzone(lx, kLeftAxialDeadzone);
+                            if (lx != 0.0f)
+                                lx = stickTarget(lx);
+                        }
+                        if (!keyLeftY && ly != 0.0f)
+                        {
+                            ly = axialDeadzone(ly, kLeftAxialDeadzone);
+                            if (ly != 0.0f)
+                                ly = stickTarget(ly);
+                        }
+                    }
                 }
             }
             // the pause menu: Enter / Escape as Cross / Triangle, the mouse's steps and clicks (game/vcs_frontend.h);
@@ -548,9 +699,7 @@ namespace vcs::input
 
             // the mouse camera, on top of the right stick: worked out once per game frame (the game reads the pad three
             // times a frame; the frame's other reads repeat the deflection)
-            const auto now = ps2x::hostNow();
             const float dt = g_mouse.last.time_since_epoch().count() ? std::chrono::duration<float>(now - g_mouse.last).count() : 0.0f;
-            const uint32_t frame = g_rdram ? rd32(kFrameCounter) : 0;
             if (freeCamera)
                 g_mouse = {};
             else if (frame != g_mouse.frame || dt >= 0.25f || dt == 0.0f)
@@ -1472,6 +1621,10 @@ namespace vcs::input
         g_diagWalk = !(diagEnv && diagEnv[0] == '0');
         if (!g_diagWalk)
             std::fprintf(stderr, "[input] diagonal left-stick compensation off (VCS_DIAG_WALK=0)\n");
+        if (const char *euroEnv = std::getenv("VCS_LEFT_EURO"); euroEnv && euroEnv[0] == '0')
+            g_leftEuroEnabled = false;
+        if (const char *coneEnv = std::getenv("VCS_CARDINAL_CONE"); coneEnv && *coneEnv)
+            g_cardinalConeDeg = std::clamp(std::strtof(coneEnv, nullptr), 0.0f, 35.0f);
         rebuild();
         if (g_enabled)
             PSPadBackend::setReader(&readPad);
