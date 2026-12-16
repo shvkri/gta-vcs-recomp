@@ -109,12 +109,17 @@ class Check:
             g.wait_frames(45)
             s2 = station()
             self.ok("GTA V buttons: the D-pad steps the radio both ways", s1 == (s0 + 1) % 10 and s2 == s0, "%d -> %d -> %d" % (s0, s1, s2))
-            # the right stick turns the camera again (no free aim in a vehicle: it only moved the camera)
+            # the right stick turns the camera directly (carcam::stick: no free aim in a vehicle, rx stays centred)
+            _, _, cam_h0 = self.cam()
             g.cmd("gamepad rx 1")
+            time.sleep(0.3)
             p = self.pad()
+            _, _, cam_h1 = self.cam()
             g.cmd("gamepad rx 0")
             g.wait_frames(3)
-            self.ok("GTA V buttons: the right stick is the camera", p["buttons"] == 0 and p["rx"] != 128, str(p))
+            dh = (cam_h1 - cam_h0 + math.pi) % (2 * math.pi) - math.pi
+            self.ok("GTA V buttons: the right stick is the camera", p["buttons"] == 0 and dh < -0.3,
+                    "heading %+.3f, %s" % (dh, p))
             # Drive with the triggers: R2 / L2 instead of the pad's Cross / Square, not as well; with GTA V's buttons
             # L1 / R1 look to the sides and the pad's Cross is the handbrake
             self.setting("pad.trigger_drive", 1)

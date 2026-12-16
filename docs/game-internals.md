@@ -3778,7 +3778,11 @@ timing at 60 fps; independent timing at 60 / 144 fps got through, by luck (below
     clean GTA PC movement model only (`mouse.camera_only` removed after playtesting showed locked world-heading WASD felt
     disconnected): `CCam::FollowPed` (`0x0029DAB0`) suppresses PS2 auto-swing (`kSwingCap = 0`) and translates camera source
     points (`+0x220/+0x230`) so `A`/`D`/`S` strafing holds camera angle while idle 360° orbit and `W` camera steering work
-    natively; `VCS_FOOTCAM=0` restores PS2 auto-swing for A/B comparison.
+    natively; `VCS_FOOTCAM=0` restores PS2 auto-swing for A/B comparison. On gamepad, direct right-stick turning
+    (`vcs_input.cpp`, `Rx = Ry = 0`) enables `footcam` while `g_mouse.footTurn` (and its `300 ms` `kWallTailMs` tail) is
+    active, clears leftover wall-avoidance beta spin `0x487E54` alongside `kCamWallSkip`, and no longer triggers
+    `footcam::stickMoved()` (which is kept for keyboard camera keys / non-direct fallback modes where PS2 `CPad+6/+8` is
+    driven).
 - **The camera update** (2026-10-30, for the trainer's free camera; FUN_00378dd8 decompiled with `tools/eedecomp.py`):
   FUN_00378dd8 = CCamera::Process. At `0x378FC0` it calls **FUN_00294540 = CCam::Process** on the active CCam
   (`TheCamera + 0x70 + ActiveCam x 0x270`, ActiveCam = byte `TheCamera + 0x50`; the only caller), then

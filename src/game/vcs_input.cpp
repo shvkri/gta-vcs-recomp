@@ -129,7 +129,9 @@ namespace vcs::input
         constexpr uint32_t kCamTable = 0x00487B30u;    // the follow camera's tuning, outdoors (+0x3C indoors): +0x34 / +0x38
                                                        // the pitch limits up / down
         constexpr uint32_t kCamIndoors = 0x00489F7Cu;  // the table indoors when neither 0 nor 4 (FUN_0029dab0)
+        constexpr uint32_t kTimeStep = 0x004CD110u;    // CTimer::ms_fTimeStep (1.0 = 1/50 s)
         constexpr uint32_t kFrameCounter = 0x004CD124u; // CTimer::m_FrameCounter
+        constexpr float kStickCamRate = 2.5f;           // rad/s at pad.camera_speed = 100%
         constexpr uint32_t kUserPause = 0x004CD2ACu;   // CTimer::m_UserPause (the pause menu), m_CodePause: bytes
         constexpr uint32_t kCodePause = 0x004CD11Cu;
         uint8_t *g_rdram = nullptr;
@@ -151,7 +153,8 @@ namespace vcs::input
         // Walls (game-internals.md 12b): the on-foot camera's update pulls the camera in toward the player at a wall
         // only for a turned stick, or while this is > 0 (it sets it to 2 after a pull-in and counts it down).
         constexpr uint32_t kCamWallSkip = 0x00487E58u;
-        constexpr uint32_t kGameClock = 0x004CD104u; // CTimer::m_snTimeInMilliseconds
+        constexpr uint32_t kCamWallSpin = 0x00487E54u; // 5-line wall-avoidance beta offset decaying per frame
+        constexpr uint32_t kGameClock = 0x004CD104u;   // CTimer::m_snTimeInMilliseconds
         constexpr uint32_t kWallTailMs = 300;        // ... kept so this long after the mouse's last turn
 
         bool remoteDriveEnabled()
@@ -454,6 +457,7 @@ namespace vcs::input
                 ry *= (m.invertY ? -1.0f : 1.0f) * m.cameraScale;
                 padRx = rx;
                 padRy = ry;
+                rx = ry = 0.0f; // handled directly below (or stickTarget-mapped for fallback cameras)
             }
 
             // keyboard and mouse buttons (blocked while a menu has the input, injected keys included). While the player
@@ -544,7 +548,7 @@ namespace vcs::input
             }
             // the pause menu: Enter / Escape as Cross / Triangle, the mouse's steps and clicks (game/vcs_frontend.h);
             // what the player presses meanwhile takes over
-            buttons |= frontend::padButtons(buttons, lx != 0.0f || ly != 0.0f || rx != 0.0f || ry != 0.0f, blocked);
+            buttons |= frontend::padButtons(buttons, lx != 0.0f || ly != 0.0f || rx != 0.0f || ry != 0.0f || padRx != 0.0f || padRy != 0.0f, blocked);
 
             // the mouse camera, on top of the right stick: worked out once per game frame (the game reads the pad three
             // times a frame; the frame's other reads repeat the deflection)
@@ -570,7 +574,11 @@ namespace vcs::input
                 // A hand on the mouse moves it intentionally (gentle glide or fast flick)
                 g_mouse.moved = std::fabs(dx) + std::fabs(dy);
                 keysUsed = keysUsed || g_mouse.moved >= 6.0f;
-                const bool on = m.mouseCamera && !blocked;
+                const bool mouseOn = m.mouseCamera && !blocked;
+                const bool padCamOn = !blocked && !game.paused;
+                const float gameDt = (padCamOn && g_rdram) ? std::clamp(rdf(kTimeStep), 0.0f, 5.0f) / 50.0f : 0.0f;
+                const float stickTurn = padCamOn ? -padRx * kStickCamRate * gameDt : 0.0f;
+                const float stickTilt = padCamOn ? -padRy * kStickCamRate * gameDt : 0.0f;
                 // up (+) for a mouse moved forward (SDL: y grows downwards); the game looks up for a stick pulled
                 // back (y > 0)
                 const float up = -dy * (m.mouseInvertY ? -1.0f : 1.0f);
@@ -615,29 +623,31 @@ namespace vcs::input
                 {
                     // free aim turns the camera itself (aim::update)
                 }
-                else if (on && scopeMode(mode) && !game.driving)
+                else if ((mouseOn || padCamOn) && scopeMode(mode) && !game.driving)
                 {
-                    // the scopes and first-person weapon views turn by the mouse itself, as the follow camera's heading:
-                    // their update adds the stick's speed to +0x78 / +0x7C and keeps them in its limits
-                    // (FUN_00297cb8); zoomed in they turn slower. Attached to a vehicle (+0x858: a gun in a helicopter's
+                    // the scopes and first-person weapon views turn by the mouse / right stick itself, as the follow
+                    // camera's heading: their update adds the stick's speed to +0x78 / +0x7C and keeps them in its
+                    // limits (FUN_00297cb8); zoomed in they turn slower. Attached to a vehicle (+0x858: a gun in a helicopter's
                     // door) the heading is the turn from the side he faces, signed and kept within the attachment's
                     // limit: wrapped into 0..2 pi, a turn right of the middle became the limit on the left
                     const float look = m.mouseLook * fov / 70.0f;
-                    const float turn = -dx * look;
+                    const float turn = (mouseOn ? -dx * look : 0.0f) + stickTurn * (fov / 70.0f);
+                    const float tilt = (mouseOn ? up * look : 0.0f) + stickTilt * (fov / 70.0f);
                     float beta = std::fmod(rdf(cam + 0x7C) + turn, 6.2831855f);
                     if (rd32(rd32(kPlayerPed) + 0x858))
                         beta = std::clamp(rdf(cam + 0x7C) + turn, -3.1415926f, 3.1415926f);
                     else if (beta < 0.0f)
                         beta += 6.2831855f;
                     wrf(cam + 0x7C, beta);
-                    wrf(cam + 0x78, rdf(cam + 0x78) + up * look);
+                    wrf(cam + 0x78, rdf(cam + 0x78) + tilt);
                 }
-                else if (on && game.footCamera)
+                else if ((mouseOn || padCamOn) && game.footCamera)
                 {
                     // heading: right turns clockwise (the angle falls), kept in 0..2 pi as the game keeps it. The camera
                     // eases its heading back toward where it stands (its source points, +0x220 / +0x230, placed around
                     // the player from the heading at the end of each update), so those turn with it.
-                    const float turn = -dx * m.mouseLook;
+                    const float turn = (mouseOn ? -dx * m.mouseLook : 0.0f) + stickTurn;
+                    const float tiltRaw = (mouseOn ? up * m.mouseLook : 0.0f) + stickTilt;
                     if (turn != 0.0f)
                     {
                         float beta = std::fmod(rdf(kCam + 0x7C) + turn, 6.2831855f);
@@ -658,7 +668,7 @@ namespace vcs::input
                     const uint32_t indoors = rd32(kCamIndoors);
                     const uint32_t table = kCamTable + (indoors != 0 && indoors != 4 ? 0x3Cu : 0u);
                     const float alpha = rdf(kCam + 0x78);
-                    const float tilt = std::clamp(alpha + up * m.mouseLook, -rdf(table + 0x38), rdf(table + 0x34)) - alpha;
+                    const float tilt = std::clamp(alpha + tiltRaw, -rdf(table + 0x38), rdf(table + 0x34)) - alpha;
                     if (tilt != 0.0f)
                     {
                         wrf(kCam + 0x78, alpha + tilt);
@@ -696,19 +706,26 @@ namespace vcs::input
                     }
                     else if (clock - g_mouse.footTurned > kWallTailMs)
                         g_mouse.footTurn = false;
-                    if (wallFix && g_mouse.footTurn && rd32(kCamWallSkip) == 0)
-                        wr32(kCamWallSkip, 1);
+                    if (wallFix && g_mouse.footTurn)
+                    {
+                        if (rd32(kCamWallSkip) == 0)
+                            wr32(kCamWallSkip, 1);
+                        // Clear leftover wall-avoidance spin so FollowPed doesn't add it to direct turns (Rx=Ry=0).
+                        wrf(kCamWallSpin, 0.0f);
+                    }
                 }
-                else if (on && game.driving && carcam::turns(mode))
+                else if ((mouseOn || padCamOn) && game.driving && carcam::turns(mode))
                 {
-                    // the camera behind a vehicle turns by the mouse itself and stays where it is put while the mouse
-                    // moves, then goes back behind the car (game/vcs_carcam.h)
-                    if (!game.paused)
+                    // the camera behind a vehicle turns directly by the mouse (held, then returns) and by the right
+                    // stick (immediate, keeping state=Idle)
+                    if (mouseOn && !game.paused)
                         carcam::mouse(-dx * m.carLook, up * m.carLook);
+                    if (stickTurn != 0.0f || stickTilt != 0.0f)
+                        carcam::stick(stickTurn, stickTilt);
                 }
                 else
                 {
-                    if (on && dt > 0.0f && dt < 0.25f)
+                    if (mouseOn && dt > 0.0f && dt < 0.25f)
                     {
                         // the mouse's speed as the game's stick value, past its dead third
                         g_mouse.x = stickTarget(dx / dt * m.mouseScale);
@@ -818,13 +835,30 @@ namespace vcs::input
                     g_mouse.wheelSteps = 0;
             }
             // the right stick (the gamepad's, or the camera keys) on the camera behind a vehicle hands it back to the
-            // game at once, should the mouse have held it a moment before (game/vcs_carcam.h)
-            if (rx != 0.0f || ry != 0.0f)
+            // game at once, should the mouse have held it a moment before (game/vcs_carcam.h); fallback camera modes
+            // map the gamepad's right stick past FUN_002842e8's dead third.
+            const bool keyCamStick = rx != 0.0f || ry != 0.0f;
+            const bool padCamStick = !blocked && !game.paused && !g_mouse.aim.own && !g_mouse.aim.camera && (padRx != 0.0f || padRy != 0.0f);
+            bool padDirect = false;
+            if (padCamStick && g_rdram)
+            {
+                const uint32_t cam = kTheCamera + 0x70u + g_rdram[kTheCamera + 0x50u] * 0x270u;
+                const uint32_t mode = rd32(cam) & 0xFFFFu;
+                padDirect = game.footCamera || (scopeMode(mode) && !game.driving) || (game.driving && carcam::turns(mode));
+            }
+            if (keyCamStick || (padCamStick && !padDirect))
             {
                 if (game.driving)
                     carcam::stickMoved();
                 else
                     footcam::stickMoved();
+            }
+            if (padCamStick && !padDirect)
+            {
+                if (padRx != 0.0f)
+                    rx += stickTarget(padRx);
+                if (padRy != 0.0f)
+                    ry += stickTarget(padRy);
             }
             rx += g_mouse.x;
             ry += g_mouse.y;
@@ -964,8 +998,10 @@ namespace vcs::input
                 g_footKeyboard = keysUsed;
                 g_footMouse = 0.0f;
             }
+            if (!game.footCamera)
+                g_mouse.footTurn = false;
             g_mouse.moved = 0.0f;
-            footcam::enable(m.mouseCamera && g_footKeyboard);
+            footcam::enable((m.mouseCamera && g_footKeyboard) || g_mouse.footTurn);
 
             const uint16_t word = static_cast<uint16_t>(~buttons);
             data[2] = static_cast<uint8_t>(word & 0xFF);

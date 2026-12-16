@@ -72,6 +72,7 @@ namespace vcs::carcam
         State g_state = State::Idle;
         std::atomic<int> g_stateShown{0};
         float g_turn = 0.0f, g_tilt = 0.0f; // the mouse since the last update
+        float g_stickTurn = 0.0f, g_stickTilt = 0.0f; // the gamepad right stick since the last update
         bool g_stick = false;               // the right stick since the last update
         uint32_t g_vehicle = 0, g_frame = 0;
         float g_idle = 0.0f, g_returning = 0.0f; // seconds of game time without the mouse, on the way back
@@ -210,8 +211,9 @@ namespace vcs::carcam
         void prepare(uint32_t cam)
         {
             const bool stick = g_stick;
+            const float stickTurn = g_stickTurn, stickTilt = g_stickTilt;
             const float turn = stick ? 0.0f : g_turn, tilt = stick ? 0.0f : g_tilt;
-            g_turn = g_tilt = 0.0f;
+            g_turn = g_tilt = g_stickTurn = g_stickTilt = 0.0f;
             g_stick = false;
             const uint32_t mode = rd32(cam) & 0xFFFFu;
             const uint32_t vehicle = rd32(cam + kCamTargetEntity);
@@ -221,13 +223,18 @@ namespace vcs::carcam
             const uint32_t frame = rd32(kFrameCounter);
             const bool gap = frame - g_frame > 1;
             g_frame = frame;
-            // the stick turns it as the game does (the speeds it builds up are zeroed here while held, and its small
-            // steps snapped back)
-            if (!usable || vehicle != g_vehicle || gap || stick)
+            // the stick turns it directly while held (keeping state=Idle), or hands it back to the game immediately
+            const bool stickRotate = stick && (stickTurn != 0.0f || stickTilt != 0.0f);
+            if (!usable || vehicle != g_vehicle || gap)
             {
                 reset(usable ? vehicle : 0);
                 if (!usable)
                     return;
+            }
+            else if (stick)
+            {
+                pullOff(false);
+                setState(State::Idle);
             }
 
             const float step = rdf(kTimeStep);
@@ -269,6 +276,17 @@ namespace vcs::carcam
                 }
             }
 
+            if (stickRotate)
+            {
+                pullOff(true);
+                for (uint32_t off : kCamPoints)
+                    for (int i = 0; i < 3; ++i)
+                        wrf(cam + off + i * 4, rdf(cam + off + i * 4) + moved[i]);
+                wrf(cam + kCamHeadingSpeed, 0.0f);
+                wrf(cam + kCamPitchSpeed, 0.0f);
+                turnCamera(cam, p, stickTurn, stickTilt);
+                return;
+            }
             if (g_state == State::Idle)
             {
                 pullOff(false);
@@ -375,6 +393,14 @@ namespace vcs::carcam
     }
 
     void stickMoved() { g_stick = true; }
+
+    void stick(float turn, float tilt)
+    {
+        g_stickTurn += turn;
+        g_stickTilt += tilt;
+        if (turn != 0.0f || tilt != 0.0f)
+            g_stick = true;
+    }
 
     void setReturnDelay(float seconds) { g_delay.store(seconds, std::memory_order_relaxed); }
 }
