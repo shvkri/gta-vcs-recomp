@@ -5627,7 +5627,8 @@ namespace
             if (batch.vertexCount == 0u)
                 return;
             HwState s{};
-            if (!buildState(batch, s))
+            const uint32_t source = gsCurrentDrawSource();
+            if (!buildState(batch, s, isMenuDraw(batch.state, batch.vertices.data(), batch.vertexCount, source)))
                 return;
             const uint8_t type = batch.state.prim.type;
             const auto &ctx = batch.state.context;
@@ -5821,7 +5822,7 @@ namespace
             GSPrimitiveBatch batch{};
             batch.state = state;
             HwState s{};
-            if (!buildState(batch, s))
+            if (!buildState(batch, s, isMenuDraw(state, vertices, count, gsCurrentDrawSource())))
                 return true; // ZTST NEVER: Submit draws nothing either
             if (lines) // as Submit draws a line: its two vertices, mode 1, one primitive at a time
             {
@@ -7881,46 +7882,7 @@ namespace
             if (!ready.empty())
             {
                 for (auto &image : ready)
-                {
-                    const uint64_t key = render::TextureReplacements::key(image->id);
-                    TexCreate t;
-                    t.key = key; t.w = image->width; t.h = image->height;
-                    static const bool earlyPng = [] {
-                        const char *e = std::getenv("PS2X_HW_EARLY_PNG");
-                        return !(e && *e == '0');
-                    }();
-                    if (!image->dds() && !image->pixels.empty())
-                    {
-                        if (!(earlyPng && earlyStochasticEnabled() && makeReplacementEarly(t, image, true)))
-                        {
-                            t.minAlpha = computeMinAlpha(image->pixels);
-                            t.stochastic = isStochasticSurface(image->pixels, t.w, t.h);
-                            if (earlyPng)
-                                makeReplacementEarly(t, image, false);
-                        }
-                    }
-                    else
-                    {
-                        if (auto sit = m_replacementStochastic.find(image->id); sit != m_replacementStochastic.end())
-                            t.stochastic = sit->second;
-                        else if (auto pit = m_pendingReplacementStochastic.find(image->id); pit != m_pendingReplacementStochastic.end())
-                        {
-                            pit->second->done.wait(false);
-                            t.stochastic = pit->second->stochastic;
-                            m_replacementStochastic[image->id] = t.stochastic;
-                            m_pendingReplacementStochastic.erase(pit);
-                        }
-                        if (image->dds() || earlyPng)
-                            makeReplacementEarly(t, image, false);
-                    }
-                    const size_t bytes = image->gpuBytes(m_anisotropy != 0); // [gta-recomp] a DDS's own size (block-compressed)
-                    t.replacement = std::move(image);
-                    m_frame->cmds.push_back({CmdType::TexCreate, uint32_t(m_frame->textures.size())});
-                    m_frame->textures.push_back(std::move(t));
-                    m_texLru[key] = m_frameIndex;
-                    m_replacementBytes += bytes;
-                    m_replacementSizes[key] = bytes;
-                }
+                    publishReplacementImage(std::move(image));
                 ++m_texStateVersion; ++m_texEvictions;
                 m_bindCacheValid = false;
             }
@@ -8720,8 +8682,76 @@ namespace
         }
 
     private:
+        // [gta-recomp] Publish one loaded replacement texture into the active frame and LRU cache.
+        uint64_t publishReplacementImage(std::shared_ptr<const render::ReplacementImage> image)
+        {
+            const uint64_t key = render::TextureReplacements::key(image->id);
+            TexCreate t;
+            t.key = key;
+            t.w = image->width;
+            t.h = image->height;
+            static const bool earlyPng = [] {
+                const char *e = std::getenv("PS2X_HW_EARLY_PNG");
+                return !(e && *e == '0');
+            }();
+            if (!image->dds() && !image->pixels.empty())
+            {
+                if (!(earlyPng && earlyStochasticEnabled() && makeReplacementEarly(t, image, true)))
+                {
+                    t.minAlpha = computeMinAlpha(image->pixels);
+                    t.stochastic = isStochasticSurface(image->pixels, t.w, t.h);
+                    if (earlyPng)
+                        makeReplacementEarly(t, image, false);
+                }
+            }
+            else
+            {
+                if (auto sit = m_replacementStochastic.find(image->id); sit != m_replacementStochastic.end())
+                    t.stochastic = sit->second;
+                else if (auto pit = m_pendingReplacementStochastic.find(image->id); pit != m_pendingReplacementStochastic.end())
+                {
+                    pit->second->done.wait(false);
+                    t.stochastic = pit->second->stochastic;
+                    m_replacementStochastic[image->id] = t.stochastic;
+                    m_pendingReplacementStochastic.erase(pit);
+                }
+                if (image->dds() || earlyPng)
+                    makeReplacementEarly(t, image, false);
+            }
+            const size_t bytes = image->gpuBytes(m_anisotropy != 0); // [gta-recomp] a DDS's own size (block-compressed)
+            t.replacement = std::move(image);
+            m_frame->cmds.push_back({CmdType::TexCreate, uint32_t(m_frame->textures.size())});
+            m_frame->textures.push_back(std::move(t));
+            m_texLru[key] = m_frameIndex;
+            m_replacementBytes += bytes;
+            m_replacementSizes[key] = bytes;
+            return key;
+        }
+
+        // [gta-recomp] Identify pause/frontend menu draws so missing HD replacement textures load before frame 1 draws.
+        bool isMenuDraw(const GSDrawState &state, const GSVertex *vertices, uint32_t count, uint32_t source) const
+        {
+            if (gsDrawSourcePath(source) != 2u)
+                return false;
+            if (m_frame && m_frame->menu)
+                return true;
+            const GSHwAnchorFn classify = g_hudClassifier.load(std::memory_order_relaxed);
+            if (!classify || !vertices || count == 0u)
+                return false;
+            const float ofx = state.context.xyoffset.ofx / 16.0f;
+            const float ofy = state.context.xyoffset.ofy / 16.0f;
+            float xy[2 * 8];
+            const uint32_t n = std::min<uint32_t>(count, 8u);
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                xy[2 * i] = vertices[i].x - ofx;
+                xy[2 * i + 1] = vertices[i].y - ofy;
+            }
+            return (classify(xy, n) & GSHwAnchorMenu) != 0;
+        }
+
         // ---- recording helpers (game thread) -----------------------------------------------------------------
-        bool buildState(const GSPrimitiveBatch &batch, HwState &s)
+        bool buildState(const GSPrimitiveBatch &batch, HwState &s, bool syncMenu = false)
         {
             const GSDrawState &d = batch.state;
             const GSContext &c = d.context;
@@ -8774,7 +8804,7 @@ namespace
                 s.maxu = (cl >> 14) & 0x3FFu;
                 s.minv = (cl >> 24) & 0x3FFu;
                 s.maxv = (cl >> 34) & 0x3FFu;
-                if (!bindTexture(d, s))
+                if (!bindTexture(d, s, syncMenu))
                     s.tme = 0u;
             }
             else
@@ -8785,7 +8815,7 @@ namespace
         }
 
         // Texture source: a render target (GPU) or decoded CPU VRAM (cached).
-        bool bindTexture(const GSDrawState &d, HwState &s)
+        bool bindTexture(const GSDrawState &d, HwState &s, bool syncMenu = false)
         {
             // [gta-recomp] Consecutive primitives mostly use the same texture: reuse the last binding while the texture
             // registers and everything the key depends on (page generations, CLUT, render targets) are unchanged.
@@ -8807,7 +8837,8 @@ namespace
             in.w = d.textureWidth;
             in.h = d.textureHeight;
             ++m_bindCalls;
-            if (m_bindCacheValid && std::memcmp(&in, &m_bindIn, sizeof(in)) == 0)
+            if (m_bindCacheValid && std::memcmp(&in, &m_bindIn, sizeof(in)) == 0 &&
+                !(syncMenu && m_bindResult && !m_bindOut.texIsRt && !render::TextureReplacements::isKey(m_bindOut.texKey)))
             {
                 ++m_bindRepeats;
                 s.texIsRt = m_bindOut.texIsRt;
@@ -8891,7 +8922,8 @@ namespace
             for (uint32_t wi = 0; wi < ways; ++wi)
             {
                 BindMemo &cand = set[wi];
-                if (cand.valid && std::memcmp(&cand.in, &memoIn, sizeof(memoIn)) == 0 && cand.deps == deps)
+                if (cand.valid && std::memcmp(&cand.in, &memoIn, sizeof(memoIn)) == 0 && cand.deps == deps &&
+                    !(syncMenu && cand.result && !cand.texIsRt && !render::TextureReplacements::isKey(cand.texKey)))
                 {
                     ++m_bindMemoHits;
                     s.texIsRt = cand.texIsRt;
@@ -8918,7 +8950,7 @@ namespace
                     victim = wi;
             }
             ++m_bindMemoMisses;
-            const bool result = bindTextureUncached(d, s, clutHash);
+            const bool result = bindTextureUncached(d, s, clutHash, syncMenu);
             // the deps again: binding can create a texture (and evict others) or note a render target
             uint64_t afterPages = 0;
             if (!contentDeps)
@@ -9092,7 +9124,7 @@ namespace
             return 0;
         }
 
-        bool bindTextureUncached(const GSDrawState &d, HwState &s, uint64_t clutHash)
+        bool bindTextureUncached(const GSDrawState &d, HwState &s, uint64_t clutHash, bool syncMenu = false)
         {
             const GSTex0Reg &t = d.context.tex0;
             const uint32_t texStart = t.tbp0 * 256u;
@@ -9199,6 +9231,25 @@ namespace
                         s.texKey = replacementKey;
                         if (raster) g_rasterTextures[raster] = replacementKey;
                         return true;
+                    }
+                    static const bool menuSyncTex = [] {
+                        const char *e = std::getenv("PS2X_HW_MENU_SYNC_TEX");
+                        return !(e && e[0] == '0');
+                    }();
+                    if (syncMenu && menuSyncTex)
+                    {
+                        if (auto image = m_replacements->loadSync(repId))
+                        {
+                            const uint64_t publishedKey = publishReplacementImage(std::move(image));
+                            if (m_replacementBytes > m_replacements->budget())
+                                evictReplacements();
+                            ++m_texEvictions;
+                            m_bindCacheValid = false;
+                            s.texKey = publishedKey;
+                            if (raster)
+                                g_rasterTextures[raster] = publishedKey;
+                            return true;
+                        }
                     }
                     m_replacements->request(repId);
                 }

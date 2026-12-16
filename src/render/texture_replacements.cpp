@@ -242,6 +242,14 @@ namespace render
         std::atomic<bool> blockCompression{true}; // the device's (setBlockCompression)
         uint32_t matched = 0, loaded = 0;
 
+        static void logLoaded(const std::filesystem::path &path, const ReplacementImage &image, size_t bytes)
+        {
+            static const char *const formats[] = {"?", "RGBA8", "R32F", "D32F", "BGRA8", "BC1", "BC2", "BC3", "BC4", "BC5", "BC7"};
+            std::fprintf(stderr, "[textures] loaded %s (%ux%u %s, %zu levels, %.2f MiB)\n", path.filename().string().c_str(),
+                         image.width, image.height, image.dds() ? formats[size_t(image.format)] : "PNG",
+                         image.dds() ? image.levelOffsets.size() : size_t(1), bytes / 1048576.0);
+        }
+
         void run()
         {
             for (;;)
@@ -271,6 +279,7 @@ namespace render
                 {
                     files[id].failed = true;
                     files[id].pending = false;
+                    cv.notify_all();
                     std::fprintf(stderr, "[textures] failed to load %s; keeping original\n", files[id].path.string().c_str());
                     continue;
                 }
@@ -280,11 +289,9 @@ namespace render
                 if (stopping) return;
                 readyBytes += bytes;
                 ++loaded;
-                static const char *const formats[] = {"?", "RGBA8", "R32F", "D32F", "BGRA8", "BC1", "BC2", "BC3", "BC4", "BC5", "BC7"};
-                std::fprintf(stderr, "[textures] loaded %s (%ux%u %s, %zu levels, %.2f MiB)\n", files[id].path.filename().string().c_str(),
-                             image->width, image->height, image->dds() ? formats[size_t(image->format)] : "PNG",
-                             image->dds() ? image->levelOffsets.size() : size_t(1), bytes / 1048576.0);
+                logLoaded(files[id].path, *image, bytes);
                 ready.push_back(std::move(image));
+                cv.notify_all();
             }
         }
     };
@@ -407,6 +414,73 @@ namespace render
         file.pending = true;
         m->queue.push_back(id);
         m->cv.notify_all();
+    }
+    std::shared_ptr<const ReplacementImage> TextureReplacements::loadSync(uint32_t id)
+    {
+        auto takeFromReady = [&](uint32_t targetId) -> std::shared_ptr<const ReplacementImage> {
+            for (auto it = m->ready.begin(); it != m->ready.end(); ++it)
+            {
+                if ((*it)->id == targetId)
+                {
+                    auto img = std::move(*it);
+                    m->ready.erase(it);
+                    m->readyBytes -= img->pixels.size() * 4 + img->levels.size();
+                    m->files[targetId].pending = false;
+                    m->cv.notify_all();
+                    return img;
+                }
+            }
+            return {};
+        };
+        std::filesystem::path path;
+        bool bc = true;
+        {
+            std::unique_lock lock(m->mutex);
+            auto &file = m->files.at(id);
+            if (file.failed) return {};
+            if (file.pending)
+            {
+                if (auto readyImg = takeFromReady(id))
+                    return readyImg;
+                auto qit = std::find(m->queue.begin(), m->queue.end(), id);
+                if (qit != m->queue.end())
+                {
+                    m->queue.erase(qit);
+                }
+                else
+                {
+                    // Worker thread has already popped this id and is actively decoding it.
+                    m->cv.wait(lock, [&] {
+                        if (m->stopping || m->files[id].failed || !m->files[id].pending)
+                            return true;
+                        return std::any_of(m->ready.begin(), m->ready.end(), [id](const auto &img) { return img->id == id; });
+                    });
+                    if (auto readyImg = takeFromReady(id))
+                        return readyImg;
+                    if (m->stopping || m->files[id].failed)
+                        return {};
+                }
+            }
+            file.pending = true;
+            path = file.path;
+            bc = m->blockCompression.load(std::memory_order_relaxed);
+        }
+        auto image = load(path, id, bc);
+        std::lock_guard lock(m->mutex);
+        auto &file = m->files.at(id);
+        file.pending = false;
+        if (!image)
+        {
+            file.failed = true;
+            std::fprintf(stderr, "[textures] failed to load %s; keeping original\n", file.path.string().c_str());
+            m->cv.notify_all();
+            return {};
+        }
+        const size_t bytes = image->pixels.size() * 4 + image->levels.size();
+        ++m->loaded;
+        m->logLoaded(file.path, *image, bytes);
+        m->cv.notify_all();
+        return image;
     }
     std::vector<std::shared_ptr<const ReplacementImage>> TextureReplacements::takeReady()
     {

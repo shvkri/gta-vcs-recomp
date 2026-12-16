@@ -55,6 +55,7 @@ namespace render
         bool candidate(uint32_t bits) const;
         uint32_t find(uint64_t pixels, uint64_t palette, uint32_t bits);
         void request(uint32_t id);
+        std::shared_ptr<const ReplacementImage> loadSync(uint32_t id);
         std::vector<std::shared_ptr<const ReplacementImage>> takeReady();
         size_t budget() const;
         // Whether the device can make block-compressed textures (rhi::Device::blockCompression): set before the first
