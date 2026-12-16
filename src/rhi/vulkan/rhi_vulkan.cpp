@@ -788,10 +788,16 @@ namespace rhi
                     if (vkCreateImageView(m_core->device, &vi, nullptr, &t->attachmentView) != VK_SUCCESS)
                         return nullptr;
                 }
-                t->resting = ((desc.usage & UsageSampled) || t->mips > 1) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                             : (desc.usage & UsageRenderTarget)           ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                             : (desc.usage & UsageDepth)                  ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL
-                                                                          : VK_IMAGE_LAYOUT_GENERAL;
+                // [gta-recomp] MSAA targets cannot be bound directly as graphics textures (setTexture checks samples == 1;
+                // readable() resolves color via TRANSFER_SRC, and compute Hi-Z transitions depth itself in dispatch).
+                // Keeping them in attachment layouts between passes avoids per-pass MSAA metadata decompression.
+                const bool msaaResting = t->samples != VK_SAMPLE_COUNT_1_BIT;
+                t->resting = (msaaResting && (desc.usage & UsageRenderTarget))   ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                             : (msaaResting && (desc.usage & UsageDepth))        ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL
+                             : ((desc.usage & UsageSampled) || t->mips > 1)      ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                             : (desc.usage & UsageRenderTarget)                  ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                             : (desc.usage & UsageDepth)                         ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL
+                                                                                 : VK_IMAGE_LAYOUT_GENERAL;
                 return t;
             }
 

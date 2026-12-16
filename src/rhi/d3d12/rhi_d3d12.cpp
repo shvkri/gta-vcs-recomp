@@ -2529,11 +2529,16 @@ namespace rhi
                     rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
                 if (isStorage)
                     rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                t->resting = (desc.usage & UsageSampled) || t->mips > 1u ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-                             : (desc.usage & UsageRenderTarget)         ? D3D12_RESOURCE_STATE_RENDER_TARGET
-                             : (desc.usage & UsageDepth)                ? D3D12_RESOURCE_STATE_DEPTH_WRITE
-                             : isStorage                                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
-                                                                        : D3D12_RESOURCE_STATE_COMMON;
+                // [gta-recomp] MSAA targets cannot be bound as graphics SRVs (prepareDraw checks samples == 1;
+                // readable() resolves color via RESOLVE_SOURCE, and compute Hi-Z transitions depth in dispatch).
+                // Resting in attachment states avoids per-pass HTILE/FMASK decompression between passes.
+                t->resting = (msaa && (desc.usage & UsageRenderTarget))    ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                             : (msaa && (desc.usage & UsageDepth))         ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                             : (desc.usage & UsageSampled) || t->mips > 1u ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                             : (desc.usage & UsageRenderTarget)            ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                             : (desc.usage & UsageDepth)                   ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                             : isStorage                                   ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                                                           : D3D12_RESOURCE_STATE_COMMON;
                 t->state = copied ? D3D12_RESOURCE_STATE_COPY_DEST : t->resting;
                 const D3D12_HEAP_PROPERTIES heap = heapProps(D3D12_HEAP_TYPE_DEFAULT);
                 HRESULT hr = E_FAIL;

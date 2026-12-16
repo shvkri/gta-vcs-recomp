@@ -3591,10 +3591,15 @@ namespace
             static const bool on = !(std::getenv("PS2X_HW_ARENA_SPECIALISE") && *std::getenv("PS2X_HW_ARENA_SPECIALISE") == '0');
             return on;
         }
-        static bool hizHalfEnabled()
+        // [gta-recomp] MSAA depth Hi-Z defaults to full-res mip0 + single-batch rebuild: half-res MSAA compute
+        // does 4x per-thread Texture2DMS loads (16-32 loads/thread) and multibatch HTILE transitions stall MSAA.
+        static bool hizHalfEnabled(bool msaa = false)
         {
-            static const bool on = !(std::getenv("PS2X_HIZ_HALF") && *std::getenv("PS2X_HIZ_HALF") == '0');
-            return on;
+            static const int forced = [] {
+                const char *e = std::getenv("PS2X_HIZ_HALF");
+                return (e && *e) ? (*e == '0' ? 0 : 1) : -1;
+            }();
+            return forced >= 0 ? (forced != 0) : !msaa;
         }
         static uint32_t minIndirectCmds()
         {
@@ -4220,13 +4225,13 @@ namespace
         {
             endPass();
             const uint32_t srcW = depthTarget.desc().width, srcH = depthTarget.desc().height;
-            const bool halfHiZ = hizHalfEnabled() && srcW >= 64u && srcH >= 64u;
+            const bool msaa = depthTarget.desc().samples > 1u;
+            const bool halfHiZ = hizHalfEnabled(msaa) && srcW >= 64u && srcH >= 64u;
             const uint32_t w = halfHiZ ? std::max(1u, srcW >> 1u) : srcW;
             const uint32_t h = halfHiZ ? std::max(1u, srcH >> 1u) : srcH;
             if (!srcW || !srcH || !ensureHiZTex(w, h))
                 return false;
             clearComputeBindings();
-            const bool msaa = depthTarget.desc().samples > 1u;
             m_dev.setStorageTexture(msaa ? 1u : 0u, &depthTarget, ~0u, true);
             m_dev.setStorageTexture(0u, m_hizTex.get(), 0u, false);
             render::GpuHiZParams hp{srcW, srcH, w, h};
@@ -4523,8 +4528,9 @@ namespace
             const bool hadHistBefore = m_hizEverValid;
             const bool bypassHist = twoPassHiZ && !hadHistBefore;
 
+            const bool msaaDepth = batchDepth && batchDepth->desc().samples > 1u;
             const bool halfHiZ =
-                enableHiZ && batchDepth && hizHalfEnabled() && batchDepth->desc().width >= 64u &&
+                enableHiZ && batchDepth && hizHalfEnabled(msaaDepth) && batchDepth->desc().width >= 64u &&
                 batchDepth->desc().height >= 64u;
             const uint32_t hizTexW = batchDepth ? (halfHiZ ? std::max(1u, batchDepth->desc().width >> 1u) : batchDepth->desc().width) : 1u;
             const uint32_t hizTexH = batchDepth ? (halfHiZ ? std::max(1u, batchDepth->desc().height >> 1u) : batchDepth->desc().height) : 1u;
@@ -4641,10 +4647,11 @@ namespace
                     drawIndirectBuckets(batchColor, batchDepth, batchScissor, buckets, bucketCount);
             }
 
-            static const bool hizMultibatch = [] {
+            static const int forcedMultibatch = [] {
                 const char *e = std::getenv("PS2X_HW_HIZ_MULTIBATCH");
-                return !(e && e[0] == '0');
+                return (e && *e) ? (*e == '0' ? 0 : 1) : -1;
             }();
+            const bool hizMultibatch = forcedMultibatch >= 0 ? (forcedMultibatch != 0) : !msaaDepth;
             bool singlePassUpdatedVis = false;
             if (singlePassHiZ && hizMultibatch && batchDepth && buildHiZPyramid(*batchDepth))
             {
