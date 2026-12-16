@@ -3292,9 +3292,15 @@ void PS2Runtime::run()
         double spikeCpuFrames = 0.0;
         SpikeClock::time_point spikeT[6];
         const bool spikeLead = platform::frameLeadRan();
-        static const bool prePresentTickOn = [] {
+        static const int prePresentTickMode = [] {
             const char *e = std::getenv("PS2X_PRE_PRESENT_TICK");
-            return !(e && e[0] == '0');
+            if (!e || !*e)
+                return 1;
+            if (e[0] == '0')
+                return 0;
+            if (e[0] == '2' || std::strcmp(e, "force") == 0)
+                return 2;
+            return 1;
         }();
         static const bool prePresentGuardOn = [] {
             const char *e = std::getenv("PS2X_PRE_PRESENT_GUARD");
@@ -3503,7 +3509,8 @@ void PS2Runtime::run()
         prevPresentThisTick = presentThisTick;
         const bool canOverlapBottom = !prePresentGuardOn || !hostTickedThisFrame ||
             (unpacedStreak >= 4u && std::chrono::duration<double, std::milli>(SpikeClock::now() - topTickAt).count() >= 4.0);
-        if (prePresentTickOn && g_hostPaced.load(std::memory_order_relaxed) && !leadRan && canOverlapBottom)
+        const bool prePresentAllowed = prePresentTickMode == 2 || (prePresentTickMode == 1 && present::presentMode() != 1);
+        if (prePresentAllowed && g_hostPaced.load(std::memory_order_relaxed) && !leadRan && canOverlapBottom)
         {
             platform::pumpEvents(false);
             ps2HostTick(false, false);
