@@ -215,7 +215,7 @@ game-internals.md 6m; before 2026-11-05 Start was Enter and the menu took the pa
   - **Map**: drag it with the left button (it stays in the range the D-pad scrolls it); the wheel zooms (up: in, as R1).
     Cross (Enter) shows the legend, Square (Space) places the target as on the PS2.
   - **Brief, Stats**: the wheel scrolls.
-- **Gamepad**: unchanged (Start opens and closes, the D-pad / left stick move, Cross selects, Triangle goes back).
+- **Gamepad**: original PS2 controls by default (Start opens and closes, the D-pad / left stick move, Cross selects, Triangle goes back). F2 > Gamepad > Buttons > **Circle / B = Back in menus** (`pad.circle_back`, off by default; `VCS_MENU_CIRCLE_BACK=1`) optionally swaps gamepad B / Circle to go back in the pause and save menus instead of Y / Triangle (and updates menu help-bar prompts to match) without affecting gameplay bindings.
 - What the menu takes stays out of the game: the mouse buttons and the wheel aren't Circle / R1 / weapon changes while
   it is up, nor while still held after it closed (a click on Load Game doesn't punch); Escape held from opening it
   isn't a back. Any key or gamepad button pressed while the mouse is on its way to an item takes over.

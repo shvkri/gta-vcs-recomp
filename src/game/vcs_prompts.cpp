@@ -251,6 +251,8 @@ namespace vcs::prompts
         // sub-mission (R3). Nullptr: the button the player bound.
         const char *schemeButton(int ctx, int ctl)
         {
+            if (ctx == Menu && ctl == Triangle && setting("pad.circle_back"))
+                return "east";
             const bool v = setting("pad.v_layout") != 0;
             if (ctx == Vehicle && setting("pad.trigger_drive"))
                 switch (ctl)
@@ -1798,6 +1800,7 @@ namespace vcs::prompts
         // ---- the set's widths and cells (game thread, frame kick) -------------------------------------------------------
         std::shared_ptr<Atlas> g_appliedAtlas;
         bool g_appliedMenu = false;
+        bool g_appliedCircleBack = false;
 
         void resolve(int set, bool menuOpen)
         {
@@ -2090,7 +2093,8 @@ namespace vcs::prompts
             return;
         const int set = effectiveSet();
         const bool menuOpen = frontend::open();
-        if (set != g_appliedSet || g_atlas != g_appliedAtlas || menuOpen != g_appliedMenu)
+        const bool circleBack = setting("pad.circle_back") != 0;
+        if (set != g_appliedSet || g_atlas != g_appliedAtlas || menuOpen != g_appliedMenu || circleBack != g_appliedCircleBack)
         {
             resolve(set, menuOpen);
             if (set != g_appliedSet)
@@ -2098,6 +2102,7 @@ namespace vcs::prompts
             g_appliedSet = set;
             g_appliedAtlas = g_atlas;
             g_appliedMenu = menuOpen;
+            g_appliedCircleBack = circleBack;
             g_shownSet.store(set, std::memory_order_relaxed);
         }
     }

@@ -222,6 +222,7 @@ namespace vcs::input
             bool triggerShoot = false; // on foot: R2 fires, L2 aims, the D-pad changes weapon
             bool vLayout = false;      // GTA V's buttons (pad.v_layout): touchpad camera; driving R3 looks behind, the
                                        // D-pad left / right the radio, down the sub-missions; on foot R2 fires guns only
+            bool circleBack = false;   // opt-in menu Back: B / Circle goes back in pause/save menus instead of Y / Triangle
         };
 
         std::mutex g_mapMutex;
@@ -267,6 +268,7 @@ namespace vcs::input
             m.triggerDrive = settings::value("pad.trigger_drive") != 0;
             m.triggerShoot = settings::value("pad.trigger_shoot") != 0;
             m.vLayout = settings::value("pad.v_layout") != 0;
+            m.circleBack = settings::value("pad.circle_back") != 0;
             m.walk = settings::value("keys.walk_speed") / 100.0f;
             std::lock_guard<std::mutex> lock(g_mapMutex);
             g_map = m;
@@ -415,7 +417,8 @@ namespace vcs::input
                                                // schemes take the pad's own Cross / Square / Circle over, below)
             float padRx = 0.0f, padRy = 0.0f;
             bool padUsed = false, keysUsed = false; // the player's device this read (lastDevice)
-            if (padConnected(physical) && !freeCamera)
+            const bool havePad = padConnected(physical) && !freeCamera;
+            if (havePad)
             {
                 // Any button, radial stick deflection past deadzone + margin, or trigger past m.trigger: gamepad is in use
                 for (int b = 0; b < GAMEPAD_BUTTON_COUNT && !padUsed; ++b)
@@ -541,6 +544,14 @@ namespace vcs::input
                     if (!keyLeftY && ly != 0.0f)
                         ly = stickTarget(ly);
                 }
+            }
+            // Opt-in modern menu Back: route gamepad B / Circle to menu Back (kTriangle) while a game menu is open,
+            // keeping gameplay controls unchanged and preserving keyboard/mouse Back bindings (Escape, right click).
+            if (m.circleBack && havePad && !blocked && frontend::open())
+            {
+                buttons &= static_cast<uint16_t>(~(padBits & ~keyBits & (kTriangle | kCircle)));
+                if (padButton(GAMEPAD_EAST))
+                    buttons |= kTriangle;
             }
             // the pause menu: Enter / Escape as Cross / Triangle, the mouse's steps and clicks (game/vcs_frontend.h);
             // what the player presses meanwhile takes over
@@ -1325,6 +1336,19 @@ namespace vcs::input
             s.onChange = onChange;
             settings::add(s);
         }
+
+        s = {};
+        s.key = "pad.circle_back";
+        s.page = kPad;
+        s.section = "Buttons";
+        s.label = "Circle / B = Back in menus";
+        s.help = "In the pause and save menus, B / Circle goes back instead of Y / Triangle (modern PlayStation and Xbox "
+                 "convention). Gameplay controls are unchanged. Off: original PS2 layout (Triangle = Back).";
+        s.type = Type::Toggle;
+        s.defaultValue = 0;
+        s.env = "VCS_MENU_CIRCLE_BACK";
+        s.onChange = onChange;
+        settings::add(s);
 
         struct Percent
         {
